@@ -1,6 +1,6 @@
 # WO-ISSUE-58 — Claim authority convergence + canonical reader
 
-Status: CANDIDATE_READY / REVIEW_REQUIRED
+Status: HISTORICAL_IMPLEMENTATION_MERGED / CLAIM_CLOSEOUT_PROPOSED / FOLLOW_UP_REPAIR_PENDING
 Issue: aase7en/A-Wiki#58
 Risk: R3 — coordination authority, hooks, claim enforcement
 Topology: CONTROL_PLANE_ONLY (A-Wiki upstream authority)
@@ -558,3 +558,15 @@ GREEN evidence after repair:
 
 The completed review of `44ad8ca...` is defect evidence only. A fresh exact-head
 hosted CI and independent R3 review are required for the replacement candidate.
+
+## 2026-12-02 ? Operator-authorized historical claim reconciliation (draft)
+
+Repository owner authorized coordinator-led recovery of the existing #58 claim against current main. This is a closeout proposal only; the active canonical claim remains in force until the reviewed merge and post-main verification. Do not infer that the old owner/session is frozen or that #551 runtime mutation is accepted.
+
+- Base main: `5ea103b7912431df83a051428f015813cc469b8d`; isolated branch `fix/issue-58-claim-closeout`.
+- Historical PR #67 merged at `4c817f2d5a8663501c0158fd49e054877c4cdad7`; accepted historical head `c1bf7ea41648fcd16e2b753e75847c86a7d86648`. Historical merge CI had a py38 setup failure; current main CI 44050533053 is green, not retroactive proof of that merge CI.
+- Reuse the one-row closeout proposal documented in Issue #58 comment 7339158627, patch SHA256 db8c9e302e3eb0567c33fdec0fa47680ba4ee5457e7919665ea6ca9f6b12a23e. Only the exact historical row changes to the established DONE/done form; other 23 rows remain identical, original owner/date/branch retained, original scope preserved in Git history. Strict and legacy parsing agree; exact old task is absent in the candidate only.
+- Coordination: Issue #58 comment 7339276965 designates one draft lane, preserves all existing worktrees and untracked evidence. Independent exact-head review, hosted CI and current-writer reconciliation remain gates. No source changes, no credential access, no model dispatch, no direct main push.
+- #551 scope intersection/publication repair and #792 credential admission are separate, pending. Do not treat this administrative candidate as either repair acceptance or a grant for new source mutation.
+
+Next safe action: obtain independent exact-SHA review, reconcile current writer disposition and verify required hosted CI for this one-row closeout before expected-head merge.
