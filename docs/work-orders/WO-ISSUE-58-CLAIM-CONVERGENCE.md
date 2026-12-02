@@ -1,6 +1,6 @@
 # WO-ISSUE-58 — Claim authority convergence + canonical reader
 
-Status: CANDIDATE_READY / REVIEW_REQUIRED
+Status: HISTORICAL_IMPLEMENTATION_MERGED / ADMINISTRATIVE_CLOSEOUT (PR #101 GATE) / FOLLOW_UP_REPAIR_PENDING
 Issue: aase7en/A-Wiki#58
 Risk: R3 — coordination authority, hooks, claim enforcement
 Topology: CONTROL_PLANE_ONLY (A-Wiki upstream authority)
@@ -558,3 +558,16 @@ GREEN evidence after repair:
 
 The completed review of `44ad8ca...` is defect evidence only. A fresh exact-head
 hosted CI and independent R3 review are required for the replacement candidate.
+
+## 2026-12-02 — Operator-authorized historical claim reconciliation
+
+The project/repository owner, acting as operator, authorized the coordinator-led recovery of the historical #58 claim (Issue #58 comment 7339276965). This change proposes one administrative closeout, not a runtime fence or a new mutation grant. Canonical authority is the accepted main COLLAB.md, not this WO status or an unmerged branch.
+
+- Before merge: the original canonical claim remains in force; independent exact-head R3 review is REQUIRED, required CI must pass, and current-writer disposition must be reconciled. Neither silence nor historical stop evidence proves a current freeze. Do not merge merely because this file or the candidate row says DONE.
+- At an authorized merge: the accepted main row becomes the authoritative administrative closeout; post-main verification must confirm the merged SHA/CI, exact old-task refusal and preservation of other rows. If any check fails, hold dependent work and reconcile via the existing reviewed authority; do not reopen a stale claim or rewrite history.
+- Base main: `5ea103b7912431df83a051428f015813cc469b8d`; isolated branch `fix/issue-58-claim-closeout`. Historical PR #67 merged as `4c817f2d5a8663501c0158fd49e054877c4cdad7`; accepted historical head `c1bf7ea41648fcd16e2b753e75847c86a7d86648`. Historical merge CI had a py38 setup failure; current base CI 44050533053 is separate evidence.
+- The original one-row patch (Issue #58 comment 7339158627, SHA256 db8c9e302e3eb0567c33fdec0fa47680ba4ee5457e7919665ea6ca9f6b12a23e) was input to candidate aeccd0816e9954bff34bbe907eb4613ba0d19a83; its digest does NOT cover that two-file commit or this repair. The complete PR changes one historical COLLAB row and this existing WO status/checkpoint only. Preserve the other 23 rows and original owner/date/branch; original scope remains in Git history.
+- Independent Hermes GLM-5.4 review of aeccd081 (PR #101 comment 7342055512) returned CHANGES_REQUIRED. Confirmed literal U+003F in the added marker/separators; restore U+2705 and U+2014 using explicit UTF-8 byte/code-point checks. This repairs the formatting defect, not the current-writer blocker. Review of that old SHA is invalid for the replacement; no approval is asserted. Recheck exact candidate blobs and tests, not terminal-rendered glyphs.
+- #551 stale-consumer evidence: old worktrees can still accept a historical claim after main changes; administrative closeout is not a runtime execution fence. Preserve old worktrees/evidence, hold #551/#792 mutable admission until existing canonical freshness/ownership/execution gates pass. No source changes, no credential access, no direct main push.
+
+Next safe action: obtain independent exact-head rereview and green CI of the repaired candidate, with current-writer disposition reconciled before expected-head merge.
