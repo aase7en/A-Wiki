@@ -1,7 +1,7 @@
 ---
 name: a-rabies-report
-description: "รายงานไตรมาสวัคซีนพิษสุนัขบ้าส่ง สธ.จังหวัดจาก Rabies_DB + Screening column H — นับรายเคส, รองรับเข็มสุดท้ายผิดนัด, history 10 ปี, lookahead, HN audit และ Word รวม Q1-Q4 เพียงไฟล์เดียวต่อปีงบประมาณที่ overwrite เมื่ออัปเดต. ใช้เมื่อกล่าวถึง rabies report, Rabies_DB, Screening, HN ฉีดไม่ครบ, รายงานจังหวัด, cleanup ไฟล์งาน หรือโปรแกรมรายงานแบบ offline"
-version: 1.9.2
+description: "รายงานไตรมาสวัคซีนพิษสุนัขบ้าส่ง สธ.จังหวัดจาก Rabies_DB + episode-linked screening history — นับรายเคส, รองรับเข็มสุดท้ายผิดนัด, history 10 ปี, lookahead, HN audit และ Word รวม Q1-Q4 เพียงไฟล์เดียวต่อปีงบประมาณที่ overwrite เมื่ออัปเดต. ใช้เมื่อกล่าวถึง rabies report, Rabies_DB, Screening, HN ฉีดไม่ครบ, รายงานจังหวัด, cleanup ไฟล์งาน หรือโปรแกรมรายงานแบบ offline"
+version: 1.9.3
 author: A-Wiki
 domain: [document, thai, medical]
 lifecycle_phase: build
@@ -27,6 +27,16 @@ aliases: [/a-rabies-report, /a-report-rabies-vacc, /a-rabies]
 ❌ ไม่ใช่:
 - การสั่งยา/ฉีดวัคซีนรายคน → ใช้ระบบ HIS ตรงๆ
 - รายงานโรคอื่น → ดู a-doc types/report/
+
+## Source authority and episode linkage (v1.9.3)
+
+- Actual administration: use HOSxP/HIS records as the sole authority for vaccine/IG given, dates, doses, route and actual series. Never count a planned appointment, planned route or planned IG as administration.
+- Prior history: use BOTH documented HIS history and episode-linked patient-reported history from the site's digital screening app (e.g. AppSheet) or verified paper form. Use the established >=3-dose prior and <=180/>180-day categories. If evidence conflicts, documented HIS prior takes precedence under the existing engine; flag the conflict. Do not treat missing screening as evidence of no prior vaccination.
+- Screening can be hybrid paper/digital. Digital match coverage is not report accuracy. Missing app rows are expected and do not exclude actual HIS cases or independently block an available-evidence report. Document missing external history; review genuine ambiguities and do not invent doses or prior history.
+- Link normalized HN with exposure date and actual HIS episode start; a same-day first planned appointment may corroborate linkage but is not evidence of administration or interview time. An interview timestamp is optional, not a reporting prerequisite. Do not force uncertain date matches, apply later answers to earlier episodes or reuse stale relative near/far history across episodes without temporal evidence.
+- Read the private site README/AGENT.md and skill supplement for the live screening source and column mapping; refresh relevant fields per report and keep minimal snapshots with source revision, period and checksum in the private workspace. The engine's screening loader collapses by HN: prepare episode-appropriate input/cutoff and verify no cross-episode attribution. Use available screening and historical HIS even when digital coverage is incomplete.
+- Keep HN, patient data and live source links outside Git. Only retrieve necessary identifiers, exposure/episode dates and structured prior history. Do not modify the live screening source during reporting.
+- Preserve canonical case counting, history, lookahead, regression and report formatting rules. Reconcile the totals and audit unmatched/conflicting histories; disclose uncertainty and report based on the evidence available. If the owner elects manual entry, deliver the aggregate without editing Word.
 
 ## 📊 หน่วยนับ: "รายเคส" (ไม่ใช่ doses)
 
@@ -84,7 +94,7 @@ HN 176434:
 engine จะมี false-positive incomplete ~40 cases/Q3 (cases ที่ continuation ใน Q ถัดไป
 แต่ engine ไม่เห็น doses นั้น → classify เป็น incomplete)
 
-⚠️ **Screening data REQUIRED**: ถ้าไม่มี `--screening FILE` engine จะมี false-positive
+⚠️ **Use available screening data; digital coverage need not be complete**: ถ้าไม่มี `--screening FILE` engine จะมี false-positive
 incomplete ~20 cases/Q3 (booster cases ที่ prior อยู่ใน screening file เท่านั้น)
 
 **Implementation**: period filter ใช้ `start_date` (default); `--lookahead` + `--screening`
@@ -100,7 +110,7 @@ optional but engine warns loudly if missing
 
 **2 แหล่ง prior:**
 1. HIS data (lookback 10 ปี จาก `--history`)
-2. Screening app (ผู้ป่วยที่ฉีดที่โรงพยาบาลอื่น — `--screening` file) — บอก near/far ด้วย:
+2. Screening app / verified paper form (ผู้ป่วยที่ฉีดที่โรงพยาบาลอื่น — `--screening` file) — บอก near/far ด้วย:
    - "ภายใน 6 เดือน" → near (≤180d, ต้องการ 1 เข็ม booster)
    - "เกิน 6 เดือน" → far (≥181d, ต้องการ 2 เข็ม booster)
 3. HIS prior ชนะ screening เมื่อมีทั้งคู่ (รู้วันที่แน่ชัดกว่า)
@@ -329,7 +339,7 @@ HISTORY=(
 )
 
 # 2. รัน engine ด้วย history เต็ม + screening + lookahead + Q ที่จะทำ
-#    v1.5.0: --lookahead (เดือนแรกของ Q ถัดไป) และ --screening REQUIRED
+#    v1.5.0: --lookahead (เดือนแรกของ Q ถัดไป) และ --screening when available
 #    ถ้าไม่มี engine จะ warn loudly (false-positive incomplete risk)
 python scripts/hospital/classify_rabies.py \
   "<drive>/hospital-<site>/RabiesVacc/01_source/quarterly/<current_Q>.xls" \
@@ -424,6 +434,7 @@ screening rule, MVP และ acceptance gates ที่ `references/standalone-
 
 ## 📝 Changelog
 
+- **v1.9.3** (2026-12-07): clarify HIS actual administration versus appointment plans, complementary prior-history sources, hybrid screening coverage, optional interview timestamp and private episode linkage; no change to clinical classification engine.
 - **v1.9.2** (2026-08-14): fix Word font-family fallback
   - แก้ชื่อ family จาก `TH SarabunIT๙` เป็นชื่อที่ Windows ลงทะเบียนจริง `THSarabunIT๙` เพื่อไม่ให้ Word fallback
 - **v1.9.1** (2026-08-14): stable hospital filename
