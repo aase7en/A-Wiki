@@ -43,6 +43,7 @@
 | ✅ DONE 2026-11-17: SKILLECO-14 — merged PR #98 as `a840da92`; GLM reviewer APPROVE (all claims independently reproduced); CI 3/3; post-main Core success 44012051877; quarantine-evidence round delivered to #76 (issuecomment-6937913752); claim released | GLM (Kilo) | 2026-11-17 | A/B token fixtures (12 pairs thai/english × verbose/compact); shared tokenizer_cost lib; token-ab-measure.py UNKNOWN-billing disclosure; 6 contract tests; scoped gitignore negations | feat/token-ab-fixtures |
 | WO-AWIKI-TOKNIT-15 | GLM (Kilo) | 2026-11-17 | scripts/format-cost.py; tests/test_token_ab_fixtures.py; docs/work-orders/WO-AWIKI-TOKNIT-15* | fix/format-cost-p3-nits |
 | WO-AWIKI-SKILLECO-16 | GLM (Kilo) | 2026-11-17 | scripts/skills_registry/routing.py; skills-registry.json; tests/test_skill_route_fallback.py; docs/work-orders/WO-AWIKI-SKILLECO-16* | feat/negative-triggers |
+| WO-AWIKI-RABIES-SOURCE-20261204 | ChatGPT | 2026-12-04 | skills/awiki/a-rabies-report/SKILL.md; docs/work-orders/WO-AWIKI-RABIES-SOURCE-20261204.md | docs/rabies-source-authority-20261204 |
 
 
 Issue #54 ReviewBus release 2026-09-07: accepted head `905ee476d8622eb9e1426f03a5cdad6fda286ba7` merged via PR #56 as `967e063cb9dc2e5b43b48a00deb575235f125a94`; post-main Core CI `34133420008` SUCCESS. Q25/GLM1 implementation claim is released; durable evidence remains in `docs/work-orders/WO-REVIEW-BUS-ADDRESSED-BLOCKER-20260907.md`, Issue #54, PR #56 and Git history.
