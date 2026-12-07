@@ -8,6 +8,7 @@ Run this at the start of a session when lifecycle hooks are missing or suspect:
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import os
 import re
@@ -85,13 +86,88 @@ def line(result: CheckResult) -> str:
     return f"[{result.level}] {result.name} - {result.detail}"
 
 
+# --- Branch contract (WO-AWIKI-PREFLIGHT-BRANCH-CONTRACT, ADR 0014) ---------
+# Why a non-main branch can be OK. The main-only rule dates from 2026-05-29,
+# when the policy was "commit directly to main". It was superseded by:
+#   2026-07-18  docs/protocols/cross-agent-work-orders.md (BINDING):
+#               own worktree + branch, merged back through review
+#   2026-08-20  docs/protocols/agent-continuity-gate.md (BINDING):
+#               main is always the merge gate
+#   2026-12-05  main protection: a PR is required, so a direct commit to
+#               main is impossible
+# An attached non-main checkout is OK only when THIS checkout's COLLAB.md
+# holds a LIVE claim row naming that exact branch.
+#   * LIVE is an allowlist: the chunk cell is a bare task id. A row released
+#     under any spelling or status glyph, and a free-text row, is not LIVE.
+#   * The claims file is REPO_ROOT/COLLAB.md only. No environment variable
+#     selects it, and scripts/hooks/check_agent_claim.py is never imported
+#     (its durable source is environment-overridable).
+#   * The lookup never raises: absent, unreadable and loader failures are
+#     FAIL verdicts.
+_EXPECT_BRANCH = "expected main or a work-order branch bound to a live COLLAB claim"
+_LIVE_TASK_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_ECHO_MAX = 80
+
+
+def _echo(text: str) -> str:
+    """Cell text that is safe to print: printable characters only, capped."""
+    return "".join(ch for ch in text if ch.isprintable())[:_ECHO_MAX]
+
+
+def _load_claims_parser():
+    """Return conductor.state.parse_claims from the checkout this script runs in.
+
+    A bare ``import conductor.state`` fails when this file runs as a script
+    (the repo root is not on sys.path) and would let PYTHONPATH select another
+    package, so the script-derived root goes first for the import only.
+    """
+    root = str(Path(__file__).resolve().parent.parent)
+    already_first = sys.path[:1] == [root]
+    if not already_first:
+        sys.path.insert(0, root)
+    try:
+        module = importlib.import_module("conductor.state")
+    finally:
+        if not already_first and sys.path[:1] == [root]:
+            sys.path.pop(0)
+    return module.parse_claims
+
+
+def _durable_claims_verdict(branch: str) -> tuple[bool, str]:
+    """Decide an attached non-main checkout from this checkout's COLLAB.md."""
+    collab = REPO_ROOT / "COLLAB.md"
+    if not collab.is_file():
+        return False, f"{branch}; {_EXPECT_BRANCH}; COLLAB.md not found"
+    try:
+        parse_claims = _load_claims_parser()
+    except Exception:  # the reader is a verdict, never a crash
+        return False, f"{branch}; {_EXPECT_BRANCH}; durable claims reader unavailable"
+    try:
+        rows = parse_claims(collab)
+    except Exception:  # unreadable bytes must not raise either
+        return False, f"{branch}; {_EXPECT_BRANCH}; durable claims unreadable"
+    naming = [r for r in rows if branch and r.get("branch", "").strip() == branch]
+    live = [r for r in naming if _LIVE_TASK_ID.match(r.get("chunk", "").strip())]
+    if not live:
+        detail = f"{branch}; {_EXPECT_BRANCH}"
+        if naming:
+            detail += f" ({len(naming)} row(s) name this branch but none is a live bare task id)"
+        return False, detail
+    first = live[0]
+    detail = (f"work-order branch {branch} (claim {_echo(first.get('chunk', ''))}, "
+              f"holder {_echo(first.get('agent', ''))})")
+    if len(live) > 1:
+        detail += f" (+{len(live) - 1} more)"
+    return True, detail
+
+
 def check_branch() -> CheckResult:
     proc = run_git(["branch", "--show-current"])
     branch = proc.stdout.strip() if proc.returncode == 0 else ""
     if branch == "main":
         return CheckResult("OK", "git branch", "main")
     # GitHub Actions checks out a detached HEAD; the real branch lives in
-    # GITHUB_REF_NAME. Detached-at-main on CI satisfies the main-only policy.
+    # GITHUB_REF_NAME. Detached-at-main on CI satisfies the branch contract.
     # A "N/merge" ref is a pull_request event's merge commit — the candidate
     # main state under review — so PR CI is a legitimate main-policy context.
     # Any other branch still fails.
@@ -102,7 +178,10 @@ def check_branch() -> CheckResult:
         if re.fullmatch(r"\d+/merge", ref or ""):
             return CheckResult("OK", "git branch", f"PR merge ref on CI ({ref}) — candidate main under review")
         return CheckResult("FAIL", "git branch", f"CI ref {ref or 'unknown'}; expected main")
-    return CheckResult("FAIL", "git branch", branch or "unknown; expected main")
+    if not branch:
+        return CheckResult("FAIL", "git branch", "unknown; expected main")
+    ok, detail = _durable_claims_verdict(branch)
+    return CheckResult("OK" if ok else "FAIL", "git branch", detail)
 
 
 def check_remote(skip_remote: bool = False) -> CheckResult:
@@ -342,7 +421,7 @@ def exit_code(results: list[CheckResult]) -> int:
 def print_mobile_checklist() -> None:
     print("")
     print("Mobile/manual fallback")
-    print("- Confirm the repo is on main before editing.")
+    print("- Confirm the checkout is on main or on a work-order branch bound to a live COLLAB claim.")
     print("- Pull latest origin/main before significant work.")
     print("- Confirm Google Drive A-Wiki-Data is mounted and raw/ is visible.")
     print("- Avoid editing raw/ and never paste secrets into chat, repo files, or commands.")

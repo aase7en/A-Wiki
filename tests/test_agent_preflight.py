@@ -128,7 +128,8 @@ def test_hook_command_audit_warns_for_missing_local_config(monkeypatch, tmp_path
 
 # ---------------------------------------------------------------------------
 # CI detached HEAD: actions/checkout leaves no current branch — GITHUB_REF_NAME
-# carries the real branch and must satisfy the main-only policy.
+# carries the real branch and must satisfy the branch contract
+# (an attached checkout is bound by WO-AWIKI-PREFLIGHT-BRANCH-CONTRACT).
 # ---------------------------------------------------------------------------
 
 def test_check_branch_accepts_ci_detached_head_on_main(monkeypatch):
@@ -159,7 +160,7 @@ def test_check_branch_still_fails_detached_head_outside_ci(monkeypatch):
 # ---------------------------------------------------------------------------
 # PR CI parity (2026-08-18): pull_request workflows check out the merge ref
 # (GITHUB_REF_NAME = "N/merge"). That ref IS the candidate main state under
-# review and must satisfy the main-only policy; arbitrary branches still fail.
+# review and is accepted by the branch contract; arbitrary CI refs still fail.
 # ---------------------------------------------------------------------------
 def test_check_branch_accepts_ci_pr_merge_ref(monkeypatch):
     monkeypatch.setattr(
