@@ -97,14 +97,17 @@ def line(result: CheckResult) -> str:
 #               main is impossible
 # An attached non-main checkout is OK only when THIS checkout's COLLAB.md
 # holds a LIVE claim row naming that exact branch.
-#   * LIVE is an allowlist: the chunk cell is a bare task id. A row released
-#     in its chunk cell under any spelling or status glyph, and a free-text
-#     row, is not LIVE.
+#   * LIVE is an allowlist: the chunk cell is a bare task id and the holder
+#     cell is not empty. A row released in its chunk cell under any spelling
+#     or status glyph, and a free-text row, is not LIVE.
 #   * The claims file is REPO_ROOT/COLLAB.md only. No environment variable
 #     selects it, and scripts/hooks/check_agent_claim.py is never imported
 #     (its durable source is environment-overridable).
-#   * The lookup never raises: absent, unreadable and loader failures are
-#     FAIL verdicts.
+#   * The table is read with the strict parser. The tolerant one accepts a row
+#     with extra cells, so a malformed row could grant OK; one malformed row
+#     anywhere in the claims table fails the whole lookup.
+#   * The lookup never raises: absent, unreadable, malformed and loader
+#     failures are FAIL verdicts.
 _EXPECT_BRANCH = "expected main or a work-order branch bound to a live COLLAB claim"
 _LIVE_TASK_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _ECHO_MAX = 80
@@ -114,8 +117,8 @@ def _echo(text: str) -> str:
     """Cell text that is safe to print.
 
     A non-printable character becomes its ``<U+XXXX>`` escape instead of
-    being dropped, so two different names never print the same way. Anything
-    past 80 characters is cut and marked with ``...``.
+    being dropped, so no character is removed silently. Anything past 80
+    characters is cut and marked with ``...``.
     """
     clean = "".join(ch if ch.isprintable() else f"<U+{ord(ch):04X}>" for ch in text)
     if len(clean) <= _ECHO_MAX:
@@ -124,12 +127,14 @@ def _echo(text: str) -> str:
 
 
 def _load_claims_parser():
-    """Return conductor.state.parse_claims from the checkout this script runs in.
+    """Return conductor.state.parse_claims_strict from the checkout this runs in.
 
-    A bare ``import conductor.state`` fails when this file runs as a script
-    (the repo root is not on sys.path) and would let PYTHONPATH select another
-    package, so the script-derived root goes first for the import only. The
-    module's origin is then verified, so a cached or decoy module is refused.
+    The strict parser is the one the canonical strict reader uses: it rejects
+    every row/header width mismatch instead of keeping the first cells. A bare
+    ``import conductor.state`` fails when this file runs as a script (the repo
+    root is not on sys.path) and would let PYTHONPATH select another package,
+    so the script-derived root goes first for the import only. The module's
+    origin is then verified, so a cached or decoy module is refused.
     """
     root = Path(__file__).resolve().parent.parent
     root_text = str(root)
@@ -144,7 +149,15 @@ def _load_claims_parser():
     origin = getattr(module, "__file__", None)
     if not origin or Path(origin).resolve() != (root / "conductor" / "state.py").resolve():
         raise ImportError("conductor.state did not resolve from this checkout")
-    return module.parse_claims
+    return module.parse_claims_strict
+
+
+def _claims_failure(exc: Exception) -> str:
+    """Name why the strict reader refused, echoing only a line number."""
+    if str(exc).startswith("CLAIM_TABLE_MALFORMED"):
+        where = re.search(r"line (\d+)", str(exc))
+        return "durable claims malformed" + (f" (line {where.group(1)})" if where else "")
+    return "durable claims unreadable"
 
 
 def _durable_claims_verdict(branch: str) -> tuple[bool, str]:
@@ -163,13 +176,16 @@ def _durable_claims_verdict(branch: str) -> tuple[bool, str]:
                   and bool(branch) and r["branch"].strip() == branch]
         live = [r for r in naming
                 if isinstance(r.get("chunk"), str)
-                and _LIVE_TASK_ID.match(r["chunk"].strip())]
-    except Exception:  # unreadable or malformed data must not raise either
-        return False, f"{shown}; {_EXPECT_BRANCH}; durable claims unreadable"
+                and _LIVE_TASK_ID.match(r["chunk"].strip())
+                and isinstance(r.get("agent"), str)
+                and r["agent"].strip().lower() not in ("", "unknown")]
+    except Exception as exc:  # unreadable or malformed data must not raise either
+        return False, f"{shown}; {_EXPECT_BRANCH}; {_claims_failure(exc)}"
     if not live:
         detail = f"{shown}; {_EXPECT_BRANCH}"
         if naming:
-            detail += f" ({len(naming)} row(s) name this branch but none is a live bare task id)"
+            detail += (f" ({len(naming)} row(s) name this branch but none is a live claim:"
+                       " released, free-text, or no named holder)")
         return False, detail
     first = live[0]
     detail = (f"work-order branch {shown} (claim {_echo(first['chunk'])}, "

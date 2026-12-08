@@ -50,6 +50,18 @@ def write_collab(root, *rows):
     (root / "COLLAB.md").write_text(HEADER + "".join(rows), encoding="utf-8")
 
 
+def write_granting_store(root):
+    """A valid derived-cache file holding one live granting claim."""
+    store = root / "granting-store.json"
+    store.write_text(json.dumps({"claims": [{
+        "id": "probe", "agent": "Decoy", "session_id": "durable:WO-GRANTED",
+        "scope": ["scripts/x.py"], "goal": "grant", "phase": "plan",
+        "task_id": "WO-GRANTED", "generation": 1,
+        "ownership_state": "RECONCILED", "authority_role": "derived_same_machine_cache",
+        "started_ts": 0, "heartbeat_ts": 0, "lease_until": 4102444800.0}]}), encoding="utf-8")
+    return store
+
+
 def fake_git(stdout):
     return lambda args, timeout=20: subprocess.CompletedProcess(
         args, 0, stdout=stdout, stderr="")
@@ -179,7 +191,7 @@ def test_t3_row_released_with_done_is_not_live(checkout):
 
     assert level == "FAIL"
     assert detail.startswith(PLAIN_FAIL)
-    assert "none is a live bare task id" in detail
+    assert "none is a live claim" in detail
 
 
 def test_t4_row_bound_to_another_branch(checkout):
@@ -241,7 +253,7 @@ def test_t20_free_text_live_row_is_not_a_bare_task_id(checkout):
     level, detail = verdict()
 
     assert level == "FAIL"
-    assert "none is a live bare task id" in detail
+    assert "none is a live claim" in detail
 
 
 def test_t21_missing_collab_file(checkout):
@@ -297,13 +309,7 @@ def test_t14_claims_file_overrides_cannot_change_a_verdict(checkout, monkeypatch
     granting.write_text(HEADER + row(chunk="WO-GRANTED"), encoding="utf-8")
     # A valid derived-cache file holding one live granting claim, so a reader
     # that merged or preferred the store would find something to grant with.
-    store = checkout / "granting-store.json"
-    store.write_text(json.dumps({"claims": [{
-        "id": "probe", "agent": "Decoy", "session_id": "durable:WO-GRANTED",
-        "scope": ["scripts/x.py"], "goal": "grant", "phase": "plan",
-        "task_id": "WO-GRANTED", "generation": 1,
-        "ownership_state": "RECONCILED", "authority_role": "derived_same_machine_cache",
-        "started_ts": 0, "heartbeat_ts": 0, "lease_until": 4102444800.0}]}), encoding="utf-8")
+    store = write_granting_store(checkout)
 
     write_collab(checkout)  # nothing names the branch
     without_override = verdict()
@@ -363,7 +369,7 @@ def test_t25_absent_collab_file_is_not_replaced_by_an_environment_override(check
     granting = checkout / "granting.md"
     granting.write_text(HEADER + row(chunk="WO-GRANTED"), encoding="utf-8")
     monkeypatch.setenv("AWIKI_DURABLE_CLAIMS_FILE", str(granting))
-    monkeypatch.setenv("AWIKI_CLAIMS_STORE", str(granting))
+    monkeypatch.setenv("AWIKI_CLAIMS_STORE", str(write_granting_store(checkout)))
 
     level, detail = verdict()
 
@@ -402,3 +408,49 @@ def test_t27_an_unprintable_branch_name_is_shown_escaped_not_silently_altered(ch
 
     assert level == "FAIL", detail
     assert detail == f"{BRANCH}<U+200B>; {EXPECT}"
+
+
+# ---------------------------------------------------------------------------
+# Added after the integrator's exact-head review of PR #105 (P2): the tolerant
+# parser accepted a row with extra cells, so a malformed row could grant OK.
+# ---------------------------------------------------------------------------
+
+def test_t28_live_row_with_an_extra_cell_is_a_malformed_table_not_a_grant(checkout):
+    write_collab(checkout, row()[:-3] + "| extra |\n")
+
+    level, detail = verdict()
+
+    assert level == "FAIL", detail
+    assert "durable claims malformed" in detail
+    assert "line 7" in detail
+
+
+def test_t29_a_malformed_row_anywhere_in_the_claims_table_fails_the_lookup(checkout):
+    write_collab(checkout, row(),
+                 "| WO-OTHER-1 | Someone | 2026-12-08 | scripts/y.py |\n")
+
+    level, detail = verdict()
+
+    assert level == "FAIL", detail
+    assert "durable claims malformed" in detail
+    assert "line 8" in detail
+
+
+def test_t30_bom_and_crlf_checkout_with_a_live_row_is_ok(checkout):
+    (checkout / "COLLAB.md").write_bytes(
+        ("\ufeff" + HEADER + row()).replace("\n", "\r\n").encode("utf-8"))
+
+    level, detail = verdict()
+
+    assert level == "OK", detail
+
+
+@pytest.mark.parametrize("holder", ["", "unknown", "Unknown"])
+def test_t31_live_row_without_a_named_holder_is_not_live(checkout, holder):
+    write_collab(checkout, row(agent=holder))
+
+    level, detail = verdict()
+
+    assert level == "FAIL"
+    assert "none is a live claim" in detail
+    assert "no named holder" in detail
