@@ -27,9 +27,9 @@ superseded_by: []
 
 - LIVE is an allowlist. The chunk cell must match `^[A-Za-z0-9][A-Za-z0-9._-]*$` (a bare task id). A row released under any spelling or status glyph, and a free-text row, is not LIVE.
 - The claims file is `REPO_ROOT/COLLAB.md` only, with `REPO_ROOT` derived from the script's own location. No environment variable selects it. The claim hook module is never imported.
-- The reader is `conductor.state.parse_claims`, loaded by putting the script-derived repo root first on `sys.path` for the import only, so `PYTHONPATH` cannot select another package.
-- The lookup never raises. An absent file, unreadable bytes and a loader failure are `FAIL` verdicts with their own detail.
-- Echoed cells are stripped of non-printable characters and capped at 80 characters. When several LIVE rows name the branch, the first in file order is named and a count is appended.
+- The reader is `conductor.state.parse_claims`, loaded by putting the script-derived repo root first on `sys.path` for the import only, so `PYTHONPATH` cannot select another package. The module's origin is verified after the import, so a cached or decoy module is refused.
+- The lookup never raises. An absent file, unreadable bytes, a loader failure and any unexpected exception inside the lookup are `FAIL` verdicts with their own detail. The branch cell is compared with equality only.
+- Echoed cells, including the branch name, are stripped of non-printable characters and capped at 80 characters. When several LIVE rows name the branch, the first LIVE row in file order is named and the count of the remaining LIVE rows is appended.
 - `main`, CI detached `main`, CI `N/merge` and every preserved `FAIL` case keep their exact outcomes and wording.
 
 ## Alternatives Considered

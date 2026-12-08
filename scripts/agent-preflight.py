@@ -98,7 +98,8 @@ def line(result: CheckResult) -> str:
 # An attached non-main checkout is OK only when THIS checkout's COLLAB.md
 # holds a LIVE claim row naming that exact branch.
 #   * LIVE is an allowlist: the chunk cell is a bare task id. A row released
-#     under any spelling or status glyph, and a free-text row, is not LIVE.
+#     in its chunk cell under any spelling or status glyph, and a free-text
+#     row, is not LIVE.
 #   * The claims file is REPO_ROOT/COLLAB.md only. No environment variable
 #     selects it, and scripts/hooks/check_agent_claim.py is never imported
 #     (its durable source is environment-overridable).
@@ -119,43 +120,52 @@ def _load_claims_parser():
 
     A bare ``import conductor.state`` fails when this file runs as a script
     (the repo root is not on sys.path) and would let PYTHONPATH select another
-    package, so the script-derived root goes first for the import only.
+    package, so the script-derived root goes first for the import only. The
+    module's origin is then verified, so a cached or decoy module is refused.
     """
-    root = str(Path(__file__).resolve().parent.parent)
-    already_first = sys.path[:1] == [root]
+    root = Path(__file__).resolve().parent.parent
+    root_text = str(root)
+    already_first = sys.path[:1] == [root_text]
     if not already_first:
-        sys.path.insert(0, root)
+        sys.path.insert(0, root_text)
     try:
         module = importlib.import_module("conductor.state")
     finally:
-        if not already_first and sys.path[:1] == [root]:
+        if not already_first and sys.path[:1] == [root_text]:
             sys.path.pop(0)
+    origin = getattr(module, "__file__", None)
+    if not origin or Path(origin).resolve().parent != (root / "conductor").resolve():
+        raise ImportError("conductor.state did not resolve from this checkout")
     return module.parse_claims
 
 
 def _durable_claims_verdict(branch: str) -> tuple[bool, str]:
     """Decide an attached non-main checkout from this checkout's COLLAB.md."""
+    shown = _echo(branch)
     collab = REPO_ROOT / "COLLAB.md"
-    if not collab.is_file():
-        return False, f"{branch}; {_EXPECT_BRANCH}; COLLAB.md not found"
     try:
+        if not collab.is_file():
+            return False, f"{shown}; {_EXPECT_BRANCH}; COLLAB.md not found"
         parse_claims = _load_claims_parser()
     except Exception:  # the reader is a verdict, never a crash
-        return False, f"{branch}; {_EXPECT_BRANCH}; durable claims reader unavailable"
+        return False, f"{shown}; {_EXPECT_BRANCH}; durable claims reader unavailable"
     try:
-        rows = parse_claims(collab)
-    except Exception:  # unreadable bytes must not raise either
-        return False, f"{branch}; {_EXPECT_BRANCH}; durable claims unreadable"
-    naming = [r for r in rows if branch and r.get("branch", "").strip() == branch]
-    live = [r for r in naming if _LIVE_TASK_ID.match(r.get("chunk", "").strip())]
+        naming = [r for r in (parse_claims(collab) or [])
+                  if isinstance(r, dict) and isinstance(r.get("branch"), str)
+                  and bool(branch) and r["branch"].strip() == branch]
+        live = [r for r in naming
+                if isinstance(r.get("chunk"), str)
+                and _LIVE_TASK_ID.match(r["chunk"].strip())]
+    except Exception:  # unreadable or malformed data must not raise either
+        return False, f"{shown}; {_EXPECT_BRANCH}; durable claims unreadable"
     if not live:
-        detail = f"{branch}; {_EXPECT_BRANCH}"
+        detail = f"{shown}; {_EXPECT_BRANCH}"
         if naming:
             detail += f" ({len(naming)} row(s) name this branch but none is a live bare task id)"
         return False, detail
     first = live[0]
-    detail = (f"work-order branch {branch} (claim {_echo(first.get('chunk', ''))}, "
-              f"holder {_echo(first.get('agent', ''))})")
+    detail = (f"work-order branch {shown} (claim {_echo(first['chunk'])}, "
+              f"holder {_echo(str(first.get('agent', '')))})")
     if len(live) > 1:
         detail += f" (+{len(live) - 1} more)"
     return True, detail

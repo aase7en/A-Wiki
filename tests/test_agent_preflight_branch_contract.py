@@ -129,7 +129,10 @@ def test_t18_live_id_containing_done_as_a_substring_is_ok(checkout):
 
 
 def test_t19_two_live_rows_name_the_branch_first_wins_with_a_count(checkout):
+    # A released row sits first, so echoing the first row that merely names
+    # the branch, or counting all such rows, would be caught.
     write_collab(checkout,
+                 row(chunk=f"{CHECK_MARK} DONE 2026-12-08: WO-OLD-0"),
                  row(chunk="WO-FIRST-1", agent="First Holder"),
                  row(chunk="WO-SECOND-2", agent="Second Holder"))
 
@@ -138,6 +141,7 @@ def test_t19_two_live_rows_name_the_branch_first_wins_with_a_count(checkout):
     assert level == "OK", detail
     assert "WO-FIRST-1" in detail
     assert "First Holder" in detail
+    assert "WO-OLD-0" not in detail
     assert "WO-SECOND-2" not in detail
     assert "(+1 more)" in detail
 
@@ -293,7 +297,7 @@ def test_t14_claims_file_overrides_cannot_change_a_verdict(checkout, monkeypatch
     write_collab(checkout)  # nothing names the branch
     without_override = verdict()
     monkeypatch.setenv("AWIKI_DURABLE_CLAIMS_FILE", str(granting))
-    monkeypatch.setenv("AWIKI_CLAIMS_STORE", str(checkout / "claims.json"))
+    monkeypatch.setenv("AWIKI_CLAIMS_STORE", str(granting))  # an existing granting file
     with_override = verdict()
 
     assert without_override[0] == "FAIL"
@@ -329,3 +333,48 @@ def test_t23_pythonpath_decoy_cannot_supply_the_claims_reader(checkout, monkeypa
     level, detail = verdict()
 
     assert level == "FAIL", detail
+
+
+# ---------------------------------------------------------------------------
+# Added in the R3 review of the implementation (wrong implementations the
+# first plan would have let through)
+# ---------------------------------------------------------------------------
+
+def test_t24_row_whose_branch_merely_contains_this_branch_does_not_count(checkout):
+    write_collab(checkout,
+                 row(branch=f"{BRANCH}-2"),
+                 row(branch=f"prefix-{BRANCH}"))
+
+    assert verdict() == ("FAIL", PLAIN_FAIL)
+
+
+def test_t25_absent_collab_file_is_not_replaced_by_an_environment_override(checkout, monkeypatch):
+    granting = checkout / "granting.md"
+    granting.write_text(HEADER + row(chunk="WO-GRANTED"), encoding="utf-8")
+    monkeypatch.setenv("AWIKI_DURABLE_CLAIMS_FILE", str(granting))
+    monkeypatch.setenv("AWIKI_CLAIMS_STORE", str(granting))
+
+    level, detail = verdict()
+
+    assert level == "FAIL"
+    assert "COLLAB.md not found" in detail
+
+
+def test_t26_a_cached_or_decoy_claims_reader_is_refused(checkout, monkeypatch):
+    import types
+
+    write_collab(checkout)  # the real COLLAB.md grants nothing
+    decoy_state = types.ModuleType("conductor.state")
+    decoy_state.__file__ = str(checkout / "decoy" / "conductor" / "state.py")
+    decoy_state.parse_claims = lambda collab: [
+        {"chunk": "WO-DECOY", "agent": "Decoy", "claimed": "x",
+         "scope": "s", "branch": BRANCH}]
+    decoy_pkg = types.ModuleType("conductor")
+    decoy_pkg.__path__ = [str(checkout / "decoy" / "conductor")]
+    monkeypatch.setitem(sys.modules, "conductor", decoy_pkg)
+    monkeypatch.setitem(sys.modules, "conductor.state", decoy_state)
+
+    level, detail = verdict()
+
+    assert level == "FAIL", detail
+    assert "durable claims reader unavailable" in detail
