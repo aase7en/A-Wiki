@@ -45,6 +45,7 @@
 | WO-AWIKI-SKILLECO-16 | GLM (Kilo) | 2026-11-17 | scripts/skills_registry/routing.py; skills-registry.json; tests/test_skill_route_fallback.py; docs/work-orders/WO-AWIKI-SKILLECO-16* | feat/negative-triggers |
 | WO-AWIKI-RABIES-SOURCE-20261204 | ChatGPT | 2026-12-04 | skills/awiki/a-rabies-report/SKILL.md; docs/work-orders/WO-AWIKI-RABIES-SOURCE-20261204.md | docs/rabies-source-authority-20261204 |
 | WO-AWIKI-PREFLIGHT-BRANCH-CONTRACT | GLM (Kilo) | 2026-12-07 | scripts/agent-preflight.py; tests/test_agent_preflight_branch_contract.py; tests/test_agent_preflight.py; docs/work-orders/WO-AWIKI-PREFLIGHT-BRANCH-CONTRACT.md; decisions/0014-preflight-work-order-branch-contract.md; COLLAB.md | fix/preflight-branch-contract |
+| WO-AWIKI-102-CLAIM-PUBLICATION | GLM (Kilo) | 2026-12-08 | conductor/bridge.py; conductor/state.py; conductor/gate.py; scripts/lib/agent_claims.py; scripts/hooks/check_agent_claim.py; tests/test_conductor.py; tests/test_claim_strict.py; tests/test_agent_claims_hook.py; tests/test_agent_claims.py; tests/test_check_agent_claim_strict.py; tests/test_entry_gate_strict.py; docs/work-orders/WO-AWIKI-102-CLAIM-PUBLICATION.md; COLLAB.md | fix/claim-publication-102 |
 
 
 Issue #54 ReviewBus release 2026-09-07: accepted head `905ee476d8622eb9e1426f03a5cdad6fda286ba7` merged via PR #56 as `967e063cb9dc2e5b43b48a00deb575235f125a94`; post-main Core CI `34133420008` SUCCESS. Q25/GLM1 implementation claim is released; durable evidence remains in `docs/work-orders/WO-REVIEW-BUS-ADDRESSED-BLOCKER-20260907.md`, Issue #54, PR #56 and Git history.
