@@ -8,6 +8,7 @@ Run this at the start of a session when lifecycle hooks are missing or suspect:
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import os
 import re
@@ -85,13 +86,128 @@ def line(result: CheckResult) -> str:
     return f"[{result.level}] {result.name} - {result.detail}"
 
 
+# --- Branch contract (WO-AWIKI-PREFLIGHT-BRANCH-CONTRACT, ADR 0014) ---------
+# Why a non-main branch can be OK. The main-only rule dates from 2026-05-29,
+# when the policy was "commit directly to main". It was superseded by:
+#   2026-07-18  docs/protocols/cross-agent-work-orders.md (BINDING):
+#               own worktree + branch, merged back through review
+#   2026-08-20  docs/protocols/agent-continuity-gate.md (BINDING):
+#               main is always the merge gate
+#   2026-12-05  main protection: a PR is required, so a direct commit to
+#               main is impossible
+# An attached non-main checkout is OK only when THIS checkout's COLLAB.md
+# holds a LIVE claim row naming that exact branch.
+#   * LIVE is an allowlist: the chunk cell is a bare task id and the holder
+#     cell is not empty. A row released in its chunk cell under any spelling
+#     or status glyph, and a free-text row, is not LIVE.
+#   * The claims file is REPO_ROOT/COLLAB.md only. No environment variable
+#     selects it, and scripts/hooks/check_agent_claim.py is never imported
+#     (its durable source is environment-overridable).
+#   * The table is read with the strict parser. The tolerant one accepts a row
+#     with extra cells, so a malformed row could grant OK; one malformed row
+#     anywhere in the claims table fails the whole lookup.
+#   * The lookup never raises: absent, unreadable, malformed and loader
+#     failures are FAIL verdicts.
+_EXPECT_BRANCH = "expected main or a work-order branch bound to a live COLLAB claim"
+_LIVE_TASK_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_ECHO_MAX = 80
+
+
+def _echo(text: str) -> str:
+    """Cell text that is safe to print.
+
+    A non-printable character becomes its ``<U+XXXX>`` escape instead of
+    being dropped, so no character is removed silently. Anything past 80
+    characters is cut and marked with ``...``.
+    """
+    clean = "".join(ch if ch.isprintable() else f"<U+{ord(ch):04X}>" for ch in text)
+    if len(clean) <= _ECHO_MAX:
+        return clean
+    return clean[:_ECHO_MAX] + "..."
+
+
+def _load_claims_parser():
+    """Return conductor.state.parse_claims_strict from the checkout this runs in.
+
+    The strict parser is the one the canonical strict reader uses: it rejects
+    every row/header width mismatch instead of keeping the first cells. A bare
+    ``import conductor.state`` fails when this file runs as a script (the repo
+    root is not on sys.path) and would let PYTHONPATH select another package,
+    so the script-derived root goes first for the import only. The module's
+    origin is then verified, so a cached or decoy module is refused.
+    """
+    root = Path(__file__).resolve().parent.parent
+    root_text = str(root)
+    already_first = sys.path[:1] == [root_text]
+    if not already_first:
+        sys.path.insert(0, root_text)
+    try:
+        module = importlib.import_module("conductor.state")
+    finally:
+        if not already_first and sys.path[:1] == [root_text]:
+            sys.path.pop(0)
+    origin = getattr(module, "__file__", None)
+    if not origin or Path(origin).resolve() != (root / "conductor" / "state.py").resolve():
+        raise ImportError("conductor.state did not resolve from this checkout")
+    return module.parse_claims_strict
+
+
+def _claims_failure(exc: Exception) -> str:
+    """Name why the strict reader refused, echoing only numbers from its message."""
+    text = str(exc)
+    if text.startswith("CLAIM_TABLE_MALFORMED"):
+        where = re.search(r"line (\d+)(?:, expected (\d+) cells, got (\d+))?", text)
+        if where and where.group(2):
+            return (f"durable claims malformed (line {where.group(1)}: "
+                    f"expected {where.group(2)} cells, got {where.group(3)})")
+        if where:
+            return f"durable claims malformed (line {where.group(1)})"
+        return "durable claims malformed"
+    return "durable claims unreadable"
+
+
+def _durable_claims_verdict(branch: str) -> tuple[bool, str]:
+    """Decide an attached non-main checkout from this checkout's COLLAB.md."""
+    shown = _echo(branch)
+    collab = REPO_ROOT / "COLLAB.md"
+    try:
+        if not collab.is_file():
+            return False, f"{shown}; {_EXPECT_BRANCH}; COLLAB.md not found"
+        parse_claims = _load_claims_parser()
+    except Exception:  # the reader is a verdict, never a crash
+        return False, f"{shown}; {_EXPECT_BRANCH}; durable claims reader unavailable"
+    try:
+        naming = [r for r in (parse_claims(collab) or [])
+                  if isinstance(r, dict) and isinstance(r.get("branch"), str)
+                  and bool(branch) and r["branch"].strip() == branch]
+        live = [r for r in naming
+                if isinstance(r.get("chunk"), str)
+                and _LIVE_TASK_ID.match(r["chunk"].strip())
+                and isinstance(r.get("agent"), str)
+                and r["agent"].strip().lower() not in ("", "unknown")]
+    except Exception as exc:  # unreadable or malformed data must not raise either
+        return False, f"{shown}; {_EXPECT_BRANCH}; {_claims_failure(exc)}"
+    if not live:
+        detail = f"{shown}; {_EXPECT_BRANCH}"
+        if naming:
+            detail += (f" ({len(naming)} row(s) name this branch but none is a live claim:"
+                       " released, free-text, or no named holder)")
+        return False, detail
+    first = live[0]
+    detail = (f"work-order branch {shown} (claim {_echo(first['chunk'])}, "
+              f"holder {_echo(str(first.get('agent', '')))})")
+    if len(live) > 1:
+        detail += f" (+{len(live) - 1} more)"
+    return True, detail
+
+
 def check_branch() -> CheckResult:
     proc = run_git(["branch", "--show-current"])
     branch = proc.stdout.strip() if proc.returncode == 0 else ""
     if branch == "main":
         return CheckResult("OK", "git branch", "main")
     # GitHub Actions checks out a detached HEAD; the real branch lives in
-    # GITHUB_REF_NAME. Detached-at-main on CI satisfies the main-only policy.
+    # GITHUB_REF_NAME. Detached-at-main on CI satisfies the branch contract.
     # A "N/merge" ref is a pull_request event's merge commit — the candidate
     # main state under review — so PR CI is a legitimate main-policy context.
     # Any other branch still fails.
@@ -102,7 +218,10 @@ def check_branch() -> CheckResult:
         if re.fullmatch(r"\d+/merge", ref or ""):
             return CheckResult("OK", "git branch", f"PR merge ref on CI ({ref}) — candidate main under review")
         return CheckResult("FAIL", "git branch", f"CI ref {ref or 'unknown'}; expected main")
-    return CheckResult("FAIL", "git branch", branch or "unknown; expected main")
+    if not branch:
+        return CheckResult("FAIL", "git branch", "unknown; expected main")
+    ok, detail = _durable_claims_verdict(branch)
+    return CheckResult("OK" if ok else "FAIL", "git branch", detail)
 
 
 def check_remote(skip_remote: bool = False) -> CheckResult:
@@ -342,7 +461,7 @@ def exit_code(results: list[CheckResult]) -> int:
 def print_mobile_checklist() -> None:
     print("")
     print("Mobile/manual fallback")
-    print("- Confirm the repo is on main before editing.")
+    print("- Confirm the checkout is on main or on a work-order branch bound to a live COLLAB claim.")
     print("- Pull latest origin/main before significant work.")
     print("- Confirm Google Drive A-Wiki-Data is mounted and raw/ is visible.")
     print("- Avoid editing raw/ and never paste secrets into chat, repo files, or commands.")
