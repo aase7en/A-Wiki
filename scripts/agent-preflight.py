@@ -111,8 +111,16 @@ _ECHO_MAX = 80
 
 
 def _echo(text: str) -> str:
-    """Cell text that is safe to print: printable characters only, capped."""
-    return "".join(ch for ch in text if ch.isprintable())[:_ECHO_MAX]
+    """Cell text that is safe to print.
+
+    A non-printable character becomes its ``<U+XXXX>`` escape instead of
+    being dropped, so two different names never print the same way. Anything
+    past 80 characters is cut and marked with ``...``.
+    """
+    clean = "".join(ch if ch.isprintable() else f"<U+{ord(ch):04X}>" for ch in text)
+    if len(clean) <= _ECHO_MAX:
+        return clean
+    return clean[:_ECHO_MAX] + "..."
 
 
 def _load_claims_parser():
@@ -134,7 +142,7 @@ def _load_claims_parser():
         if not already_first and sys.path[:1] == [root_text]:
             sys.path.pop(0)
     origin = getattr(module, "__file__", None)
-    if not origin or Path(origin).resolve().parent != (root / "conductor").resolve():
+    if not origin or Path(origin).resolve() != (root / "conductor" / "state.py").resolve():
         raise ImportError("conductor.state did not resolve from this checkout")
     return module.parse_claims
 

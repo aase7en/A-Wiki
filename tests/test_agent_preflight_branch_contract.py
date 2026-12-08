@@ -13,6 +13,7 @@ Test classes, as recorded in the work order:
 from __future__ import annotations
 
 import importlib.util
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -155,7 +156,8 @@ def test_t22_padded_branch_cell_and_hostile_holder_cell_are_sanitised(checkout):
     assert level == "OK", detail
     assert "WO-TEST-1" in detail
     assert "\x07" not in detail
-    assert "x" * 80 in detail
+    assert "<U+0007>" in detail or "..." in detail  # escaped, then cut and marked
+    assert "x" * 80 + "..." in detail
     assert "x" * 81 not in detail
 
 
@@ -293,11 +295,20 @@ def test_t12_local_detached_head_never_matches_a_blank_branch_row(checkout, monk
 def test_t14_claims_file_overrides_cannot_change_a_verdict(checkout, monkeypatch):
     granting = checkout / "granting.md"
     granting.write_text(HEADER + row(chunk="WO-GRANTED"), encoding="utf-8")
+    # A valid derived-cache file holding one live granting claim, so a reader
+    # that merged or preferred the store would find something to grant with.
+    store = checkout / "granting-store.json"
+    store.write_text(json.dumps({"claims": [{
+        "id": "probe", "agent": "Decoy", "session_id": "durable:WO-GRANTED",
+        "scope": ["scripts/x.py"], "goal": "grant", "phase": "plan",
+        "task_id": "WO-GRANTED", "generation": 1,
+        "ownership_state": "RECONCILED", "authority_role": "derived_same_machine_cache",
+        "started_ts": 0, "heartbeat_ts": 0, "lease_until": 4102444800.0}]}), encoding="utf-8")
 
     write_collab(checkout)  # nothing names the branch
     without_override = verdict()
     monkeypatch.setenv("AWIKI_DURABLE_CLAIMS_FILE", str(granting))
-    monkeypatch.setenv("AWIKI_CLAIMS_STORE", str(granting))  # an existing granting file
+    monkeypatch.setenv("AWIKI_CLAIMS_STORE", str(store))  # an existing granting file
     with_override = verdict()
 
     assert without_override[0] == "FAIL"
@@ -378,3 +389,16 @@ def test_t26_a_cached_or_decoy_claims_reader_is_refused(checkout, monkeypatch):
 
     assert level == "FAIL", detail
     assert "durable claims reader unavailable" in detail
+
+
+def test_t27_an_unprintable_branch_name_is_shown_escaped_not_silently_altered(checkout, monkeypatch):
+    # fix/contract-branch<U+200B> is a different branch from fix/contract-branch,
+    # so it must not print as if it were the claimed one.
+    lookalike = BRANCH + "\u200b"
+    write_collab(checkout, row(chunk="WO-TEST-1", branch=BRANCH))
+    monkeypatch.setattr(agent_preflight, "run_git", fake_git(f"{lookalike}\n"))
+
+    level, detail = verdict()
+
+    assert level == "FAIL", detail
+    assert detail == f"{BRANCH}<U+200B>; {EXPECT}"

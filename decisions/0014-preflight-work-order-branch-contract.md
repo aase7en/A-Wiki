@@ -19,17 +19,17 @@ superseded_by: []
 - `scripts/agent-preflight.py::check_branch` was written on 2026-05-29, when the rule was "commit directly to main". It accepts a local `main` checkout, a CI detached checkout on `main`, and a CI `N/merge` ref. Every other checkout reports `FAIL`, the script exits 1, and `scripts/verify-awiki-ready.py` prints `[FAIL] agent preflight`.
 - The binding policy moved on: `docs/protocols/cross-agent-work-orders.md` (BINDING 2026-07-18, Rule 5) requires an own worktree and branch merged back through review; `docs/protocols/agent-continuity-gate.md` (BINDING, owner-approved 2026-08-20) makes `main` the merge gate; the Universal Loop Contract (2026-08-24) requires PR, CI, merge; and since 2026-12-05 `main` is protected, so a direct commit is impossible.
 - Result: the portable safety check rejected the only permitted path. Agents worked around it by documenting the exception (WO-ISSUE-74, PR #75).
-- Constraints found during review: existing outcomes must not weaken; no environment variable may select the claims file or the reader (`scripts/hooks/check_agent_claim.py` resolves its durable source through an environment override and loads a derived cache); claim releases are hand edits with many spellings and there is no release writer (`conductor/cli.py` has `claim` and `claims` only); the tolerant parser `conductor.state.parse_claims` skips structurally damaged rows.
+- Constraints found during review: existing outcomes must not weaken; no environment variable may select the claims file or the reader (`scripts/hooks/check_agent_claim.py` resolves its durable source through an environment override and loads a derived cache); claim releases are hand edits with many spellings and there is no release writer (the CLI's claim surface is `claim`, which writes a row, and `claims`, which reads); the tolerant parser `conductor.state.parse_claims` skips structurally damaged rows.
 
 ## Decision
 
 `check_branch` accepts an attached non-`main` checkout only when the checkout's own `COLLAB.md` holds a LIVE claim row whose branch cell equals the current branch.
 
-- LIVE is an allowlist. The chunk cell must match `^[A-Za-z0-9][A-Za-z0-9._-]*$` (a bare task id). A row released under any spelling or status glyph, and a free-text row, is not LIVE.
+- LIVE is an allowlist. The chunk cell must match `^[A-Za-z0-9][A-Za-z0-9._-]*$` (a bare task id). A row released in its chunk cell under any spelling or status glyph, and a free-text row, is not LIVE.
 - The claims file is `REPO_ROOT/COLLAB.md` only, with `REPO_ROOT` derived from the script's own location. No environment variable selects it. The claim hook module is never imported.
 - The reader is `conductor.state.parse_claims`, loaded by putting the script-derived repo root first on `sys.path` for the import only, so `PYTHONPATH` cannot select another package. The module's origin is verified after the import, so a cached or decoy module is refused.
 - The lookup never raises. An absent file, unreadable bytes, a loader failure and any unexpected exception inside the lookup are `FAIL` verdicts with their own detail. The branch cell is compared with equality only.
-- Echoed cells, including the branch name, are stripped of non-printable characters and capped at 80 characters. When several LIVE rows name the branch, the first LIVE row in file order is named and the count of the remaining LIVE rows is appended.
+- Echoed cells, including the branch name, go through one sanitiser: a non-printable character is shown as its `U+XXXX` escape (never silently dropped) and text past 80 characters is cut and marked `...`. When several LIVE rows name the branch, the first LIVE row in file order is named and the count of the remaining LIVE rows is appended.
 - `main`, CI detached `main`, CI `N/merge` and every preserved `FAIL` case keep their exact outcomes and wording.
 
 ## Alternatives Considered
