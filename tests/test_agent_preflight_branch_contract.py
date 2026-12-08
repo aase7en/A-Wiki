@@ -6,7 +6,8 @@ id), never a DONE substring test. No environment variable selects the claims
 file or the claims reader, and the lookup never raises.
 
 Test classes, as recorded in the work order:
-  RED - the verdict flips from FAIL on the old main-only checker to OK
+  RED - the verdict flips from FAIL on the old main-only checker to OK, or a
+        tightening repair flips OK to FAIL against the previous implementation
   MSG - the FAIL verdict is preserved; the new wording or detail is asserted
   PIN - green before and after the change (pure preservation)
 """
@@ -421,8 +422,7 @@ def test_t28_live_row_with_an_extra_cell_is_a_malformed_table_not_a_grant(checko
     level, detail = verdict()
 
     assert level == "FAIL", detail
-    assert "durable claims malformed" in detail
-    assert "line 7" in detail
+    assert "durable claims malformed (line 7: expected 5 cells, got 6)" in detail
 
 
 def test_t29_a_malformed_row_anywhere_in_the_claims_table_fails_the_lookup(checkout):
@@ -432,8 +432,7 @@ def test_t29_a_malformed_row_anywhere_in_the_claims_table_fails_the_lookup(check
     level, detail = verdict()
 
     assert level == "FAIL", detail
-    assert "durable claims malformed" in detail
-    assert "line 8" in detail
+    assert "durable claims malformed (line 8: expected 5 cells, got 4)" in detail
 
 
 def test_t30_bom_and_crlf_checkout_with_a_live_row_is_ok(checkout):
@@ -454,3 +453,13 @@ def test_t31_live_row_without_a_named_holder_is_not_live(checkout, holder):
     assert level == "FAIL"
     assert "none is a live claim" in detail
     assert "no named holder" in detail
+
+
+def test_t32_a_second_claims_header_of_another_width_is_malformed(checkout):
+    write_collab(checkout, row(), "| Chunk/WO | Agent |\n")
+
+    level, detail = verdict()
+
+    assert level == "FAIL", detail
+    assert "durable claims malformed (line 8)" in detail
+    assert "cells, got" not in detail

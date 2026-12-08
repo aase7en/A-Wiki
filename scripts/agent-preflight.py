@@ -153,10 +153,16 @@ def _load_claims_parser():
 
 
 def _claims_failure(exc: Exception) -> str:
-    """Name why the strict reader refused, echoing only a line number."""
-    if str(exc).startswith("CLAIM_TABLE_MALFORMED"):
-        where = re.search(r"line (\d+)", str(exc))
-        return "durable claims malformed" + (f" (line {where.group(1)})" if where else "")
+    """Name why the strict reader refused, echoing only numbers from its message."""
+    text = str(exc)
+    if text.startswith("CLAIM_TABLE_MALFORMED"):
+        where = re.search(r"line (\d+)(?:, expected (\d+) cells, got (\d+))?", text)
+        if where and where.group(2):
+            return (f"durable claims malformed (line {where.group(1)}: "
+                    f"expected {where.group(2)} cells, got {where.group(3)})")
+        if where:
+            return f"durable claims malformed (line {where.group(1)})"
+        return "durable claims malformed"
     return "durable claims unreadable"
 
 

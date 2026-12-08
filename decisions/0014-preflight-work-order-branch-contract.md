@@ -82,7 +82,7 @@ superseded_by: []
 - The sibling main-only surfaces are retired: `scripts/hooks/check_bash_no_branch.py` and the documents that still state "commit directly to main" (see the Non-goals list of the work order).
 
 ## References
-- `docs/work-orders/WO-AWIKI-PREFLIGHT-BRANCH-CONTRACT.md` (contract, test plan T1-T23, review trail)
+- `docs/work-orders/WO-AWIKI-PREFLIGHT-BRANCH-CONTRACT.md` (contract, test plan T1-T31, review trail)
 - PR #104 (claim-only admission), A-Wiki issue #102
 - `tests/test_agent_preflight_branch_contract.py`
 - `docs/protocols/cross-agent-work-orders.md`, `docs/protocols/agent-continuity-gate.md`
