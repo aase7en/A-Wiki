@@ -12,7 +12,7 @@ superseded_by: []
 # ADR-0014: Accept claim-bound work-order branches in the agent preflight
 
 ## Status
-**Accepted 2026-12-08** - the admission claim `WO-AWIKI-PREFLIGHT-BRANCH-CONTRACT` was accepted on canonical `main` (PR #104, merge `81e3dfe34602a247ccd0415b897e436f7e44a294`) and this decision ships with the reviewed implementation change for that work order.
+**Accepted 2026-12-08** - the admission claim `WO-AWIKI-PREFLIGHT-BRANCH-CONTRACT` was accepted on canonical `main` (PR #104, merge `81e3dfe34602a247ccd0415b897e436f7e44a294`) and the reviewed implementation for that work order merged as PR #105 (`da5f6a421bfa30b2a20aff20e65acab64aa3247e`).
 
 ## Context
 
@@ -82,7 +82,7 @@ superseded_by: []
 - The sibling main-only surfaces are retired: `scripts/hooks/check_bash_no_branch.py` and the documents that still state "commit directly to main" (see the Non-goals list of the work order).
 
 ## References
-- `docs/work-orders/WO-AWIKI-PREFLIGHT-BRANCH-CONTRACT.md` (contract, test plan T1-T31, review trail)
+- `docs/work-orders/WO-AWIKI-PREFLIGHT-BRANCH-CONTRACT.md` (contract, test plan T1-T32, review trail)
 - PR #104 (claim-only admission), A-Wiki issue #102
 - `tests/test_agent_preflight_branch_contract.py`
 - `docs/protocols/cross-agent-work-orders.md`, `docs/protocols/agent-continuity-gate.md`
