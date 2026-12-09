@@ -167,3 +167,47 @@ def test_hook_rejects_stale_checkout_view_of_a_published_claim(tmp_path):
 
     assert r.returncode == 2, r.stderr
     assert "DURABLE CLAIM COLLISION" in r.stderr and "other_agent" in r.stderr
+
+
+def _hook_in(repo: Path, tmp_path: Path) -> subprocess.CompletedProcess:
+    env = dict(os.environ)
+    env.pop("HOOK_SKIP", None)
+    env.pop("AWIKI_CLAIM_GATE", None)
+    env.pop("AWIKI_DURABLE_CLAIMS_FILE", None)
+    env["AWIKI_AGENT"] = "tester"
+    env["AWIKI_CLAIMS_STORE"] = str(tmp_path / "claims.json")
+    payload = {"tool_name": "Edit", "tool_input": {"file_path": "scripts/lib/foo.py"},
+               "cwd": str(repo)}
+    return subprocess.run(
+        [sys.executable, str(HOOK)], input=json.dumps(payload),
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        env=env, cwd=str(repo), timeout=30)
+
+
+def _repo_on_main(path: Path, with_uncommitted_collab: bool) -> None:
+    path.mkdir()
+    _git(path, "init", "-b", "main")
+    _git(path, "config", "user.email", "n")
+    _git(path, "config", "user.name", "T")
+    (path / "README.md").write_text("x\n", encoding="utf-8")
+    if with_uncommitted_collab:  # how an adopted repository starts out
+        (path / "COLLAB.md").write_text(HEAD, encoding="utf-8")
+    _git(path, "add", "README.md")
+    _git(path, "commit", "-qm", "init")
+
+
+def test_hook_leaves_a_workspace_with_no_accepted_table_claim_free(tmp_path):
+    """Regression guard. Giving the hook a cross-worktree view must not deny
+    every edit in an ordinary workspace. A foreign repository on main with no
+    COLLAB.md, and an adopted repository whose COLLAB.md is written but not
+    yet committed, both have an accepted line that carries no table. That is
+    not an unreadable table: the hook must stay claim-free (exit 0) instead of
+    failing closed. Only an accepted table that exists and cannot be read is
+    a fail-closed condition."""
+    for label, with_collab in (("foreign, no COLLAB.md", False),
+                               ("adopted, uncommitted COLLAB.md", True)):
+        repo = tmp_path / ("adopted" if with_collab else "foreign")
+        _repo_on_main(repo, with_collab)
+        r = _hook_in(repo, tmp_path)
+        assert r.returncode == 0, f"{label}: {r.stderr}"
+        assert "UNREADABLE" not in r.stderr and "COLLISION" not in r.stderr, label

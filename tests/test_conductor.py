@@ -1282,9 +1282,10 @@ class TestSharedWorktreeScenarios:
     def _isolated_claim_cache(self, tmp_path, monkeypatch):
         """Keep this class's claims out of the shared same-machine cache.
 
-        The writer's cache mirror resolves `.tmp/agent-claims.json` of the
-        canonical checkout and ignores `claims_store` for it, so without this
-        the fixture rows leak into the operator's real cache and block other
+        The writer's cache mirror honours an explicit `claims_store`, but falls
+        back to `.tmp/agent-claims.json` of the canonical checkout whenever no
+        store is passed. This class's success calls pass none, so without this
+        fixture the rows leak into the operator's real cache and block other
         agents' hooks (observed: `Durable claim mirror: T-A`, scope scripts/**).
         """
         sys.path.insert(0, str(REPO_ROOT / "scripts" / "lib"))
@@ -1389,12 +1390,54 @@ class TestSharedWorktreeScenarios:
         subprocess.run(["git", "commit", "-q", "-m", "drop table"], cwd=root,
                        check=True, capture_output=True)
 
-        with pytest.raises(ClaimConflict, match="CLAIM_TABLE_UNAVAILABLE"):
+        with pytest.raises(ClaimConflict, match="AUTHORITY_TABLE_ABSENT"):
             _authority_claims(other)
-        with pytest.raises(ClaimConflict, match="CLAIM_TABLE_UNAVAILABLE"):
+        with pytest.raises(ClaimConflict, match="AUTHORITY_TABLE_ABSENT"):
             self._claim(other, topic="T-B", agent="zcode",
                         scope="scripts/x.py", branch="feature/other")
         assert "T-B" not in (other / "COLLAB.md").read_text(encoding="utf-8")
+
+    def test_s1e_ref_that_exists_but_cannot_resolve_is_not_treated_as_absent(
+            self, tmp_path):
+        """Fail closed. Ref existence is tested with `show-ref`, not with a
+        quiet `rev-parse`: the latter reports a corrupt tip commit with the
+        same exit code as "no such ref", so a real accepted line was skipped,
+        the view came back empty, and the overlap was granted."""
+        import subprocess
+        from conductor.bridge import ClaimConflict, _authority_claims
+        root, other = self._shared_repo(tmp_path)
+        self._publish_on_main(root)
+        tip = subprocess.run(["git", "rev-parse", "refs/heads/main"], cwd=root,
+                             check=True, capture_output=True, text=True).stdout.strip()
+        obj = root / ".git" / "objects" / tip[:2] / tip[2:]
+        obj.chmod(0o644)
+        obj.write_bytes(b"corrupt")  # right name, wrong content
+
+        with pytest.raises(ClaimConflict, match="commit cannot be resolved"):
+            _authority_claims(other)
+        with pytest.raises(ClaimConflict, match="commit cannot be resolved"):
+            self._claim(other, topic="T-B", agent="zcode",
+                        scope="scripts/x.py", branch="feature/other")
+        assert "T-B" not in (other / "COLLAB.md").read_text(encoding="utf-8")
+
+    def test_s1f_no_accepted_line_anywhere_is_not_an_error(self, tmp_path):
+        """The one case where an empty view is right: a repository with no
+        main and no remote has nothing published to overlap with. A claim
+        there must be granted, not refused for lacking an authority table."""
+        import subprocess
+        from conductor.bridge import _authority_claims
+        lone = tmp_path / "lone"
+        lone.mkdir()
+        for args in (["init", "-b", "develop"], ["config", "user.email", "n"],
+                     ["config", "user.name", "T"]):
+            subprocess.run(["git", *args], cwd=lone, check=True, capture_output=True)
+        (lone / "COLLAB.md").write_text(self.HEAD, encoding="utf-8")
+        for args in (["add", "COLLAB.md"], ["commit", "-qm", "seed"]):
+            subprocess.run(["git", *args], cwd=lone, check=True, capture_output=True)
+
+        assert _authority_claims(lone) == []
+        assert self._claim(lone, topic="T-A", agent="zcode", scope="src/**",
+                           branch="develop")["claimed"] is True
 
     def test_s2_crash_after_publish_converges_on_the_durable_row(self, tmp_path, monkeypatch):
         root, _other = self._shared_repo(tmp_path)

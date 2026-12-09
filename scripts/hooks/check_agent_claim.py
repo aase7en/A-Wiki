@@ -159,12 +159,19 @@ def _durable_claims(workspace_root: Path | str | None = None) -> list[dict]:
                 f"existing durable claims file is unreadable/unparseable: {path}") from exc
     try:
         sys.path.insert(0, str(REPO_ROOT))
-        from conductor.bridge import _authority_claims
-        accepted = _authority_claims(root)
+        from conductor import bridge as _bridge
+        accepted = _bridge._authority_claims(root, table_absent_ok=True)
     except Exception as exc:
-        # The accepted table exists but cannot be evaluated: fail closed.
-        raise DurableClaimsUnavailable(
-            f"accepted claims table is unreadable/unparseable: {exc}") from exc
+        # An accepted line that simply carries no table yet is not an error
+        # here (table_absent_ok=True): an adopted repository writes COLLAB.md
+        # before it is ever committed, and a foreign repository has none at
+        # all. Those workspaces must stay claim-free, not have every edit
+        # denied. A resolved line whose table is UNREADABLE still fails closed.
+        if "AUTHORITY_TABLE_ABSENT" in str(exc):
+            accepted = []
+        else:
+            raise DurableClaimsUnavailable(
+                f"accepted claims table is unreadable/unparseable: {exc}") from exc
     return local + accepted
 
 

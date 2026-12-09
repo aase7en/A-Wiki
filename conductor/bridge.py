@@ -400,7 +400,11 @@ def _require_scope_disjoint(root: Path, claims: list[dict], topic: str, scope: s
 _AUTHORITY_REFS = ("refs/remotes/origin/main", "refs/heads/main")
 
 
-def _authority_claims(root: Path) -> list[dict]:
+#: The accepted ref resolves but carries no claims table at all.
+AUTHORITY_TABLE_ABSENT = "AUTHORITY_TABLE_ABSENT"
+
+
+def _authority_claims(root: Path, *, table_absent_ok: bool = False) -> list[dict]:
     """Live claims committed on the accepted line (origin/main, else main).
 
     The scope fence reads the COLLAB.md of the CURRENT checkout, so a row
@@ -408,11 +412,19 @@ def _authority_claims(root: Path) -> list[dict]:
     it and an overlapping scope gets granted twice (#102). Committed history
     is shared by every worktree, so this is the cross-worktree view.
 
-    Fail closed. Only a ref that does not resolve may advance to the next one
-    (a fresh clone has no remote). Once a ref resolves, ANY failure to read or
-    parse its table raises: an accepted table that cannot be evaluated means
-    disjointness cannot be proven. Treating a read failure as "absent" would
-    hand back an empty view and grant the overlap the fence exists to stop.
+    Three outcomes are kept apart, because conflating them is how this helper
+    failed open twice:
+      * ref absent            -> try the next ref; none resolve -> no view
+      * table absent at ref   -> ``table_absent_ok`` decides: return no view,
+                                 or raise (a repository that has an accepted
+                                 line but never published a table)
+      * ref or table UNREADABLE -> always raise; an accepted table that cannot
+                                 be evaluated means disjointness is unprovable
+
+    Ref existence is tested with ``show-ref --verify`` rather than
+    ``rev-parse --verify``: the latter reports a corrupt tip commit or an
+    unreadable ref file with the same exit code as "no such ref", which would
+    silently skip a real accepted line.
     """
     from .state import ClaimLookupError, _parse_claims_strict_text
 
@@ -426,26 +438,51 @@ def _authority_claims(root: Path) -> list[dict]:
         except (OSError, subprocess.SubprocessError) as exc:
             raise ClaimConflict(f"authority claims unavailable: {exc}") from None
 
+    def _unreadable(ref: str, why: str) -> ClaimConflict:
+        return ClaimConflict(f"CLAIM_TABLE_UNAVAILABLE on {ref}: {why}")
+
+    # Is this a Git repository at all? A plain directory (a foreign workspace,
+    # a test fixture) is not a repository with a broken ref store, and must not
+    # be reported as one. Inside a repository, failures are never "absent".
+    try:
+        inside = _git("rev-parse", "--git-dir").returncode == 0
+    except ClaimConflict:
+        raise
+    if not inside:
+        return []
+
     for ref in _AUTHORITY_REFS:
-        if _git("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}").returncode != 0:
-            continue  # ref does not resolve: legitimately absent, try the next one
+        exists = _git("show-ref", "--verify", "--quiet", ref)
+        if exists.returncode == 1:
+            continue  # no such ref: legitimately absent, try the next one
+        if exists.returncode != 0:
+            # 128 or anything else, and we ARE in a repository: the ref store
+            # itself could not be read. That is an unevaluable authority.
+            raise _unreadable(ref, "cannot read the reference store")
+        # The ref exists. From here on nothing may be mistaken for "absent".
+        tip = _git("rev-parse", "--verify", f"{ref}^{{commit}}")
+        if tip.returncode != 0:
+            raise _unreadable(ref, "ref exists but its commit cannot be resolved")
         proc = _git("show", f"{ref}:COLLAB.md")
         if proc.returncode != 0:
-            # The ref resolves but its table cannot be read. Never "absent".
-            raise ClaimConflict(
-                f"CLAIM_TABLE_UNAVAILABLE on {ref}: cannot read the accepted claims table")
+            why = "cannot read the accepted claims table"
+            missing = _git("cat-file", "-e", f"{ref}:COLLAB.md")
+            if missing.returncode == 0:
+                raise _unreadable(ref, why)  # the path exists; reading it failed
+            if not table_absent_ok:
+                raise ClaimConflict(f"{AUTHORITY_TABLE_ABSENT} on {ref}: {why}")
+            continue  # an accepted line with no table yet has nothing to overlap
         try:
             rows = _parse_claims_strict_text(proc.stdout.lstrip("\ufeff"))
         except ClaimLookupError as exc:
-            raise ClaimConflict(f"CLAIM_TABLE_UNAVAILABLE on {ref}: {exc}") from None
+            raise _unreadable(ref, str(exc)) from None
         # Same release rule as the entry gate and the claim hook, so all three
         # readers agree on what is live: a `_`-prefixed placeholder or a row
         # carrying the exact dated DONE marker is retired and never blocks.
         return [c for c in rows
                 if not c["chunk"].strip().startswith("_")
                 and not _DONE_MARKER.match(c["chunk"].strip())]
-    # No accepted line resolves at all: a repository with no main and no
-    # remote has nothing published to overlap with.
+    # No accepted line carries a table: there is nothing published to overlap.
     return []
 
 
