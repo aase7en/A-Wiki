@@ -78,6 +78,11 @@ def _table_rows(text: str):
     and before the first line that is not a table row. The readers of this
     module share this one walk, so none of them can disagree with another
     about where the table ends.
+
+    A claims header has exactly five columns. Every reader takes the owner,
+    the date, the scope and the branch from fixed positions, so a table of
+    another width is not a table any of them can evaluate: read positionally,
+    its fourth cell (a status, say) would be taken for the scope.
     """
     width = 0
     lines = text.splitlines()
@@ -92,8 +97,10 @@ def _table_rows(text: str):
         body = line[1:-1] if line.endswith("|") else line[1:]
         cells = [cell.strip() for cell in body.split("|")]
         if cells[0].lower() == "chunk/wo":
-            if len(cells) < 4 or (width and len(cells) != width):
-                raise ClaimLookupError(f"CLAIM_TABLE_MALFORMED: header at line {number}")
+            if len(cells) != 5:
+                raise ClaimLookupError(
+                    f"CLAIM_TABLE_MALFORMED: claims header at line {number} has "
+                    f"{len(cells)} cells, expected 5")
             width = len(cells)
             continue
         if cells[0].lower() == "lane":
@@ -123,9 +130,36 @@ def _parse_claims_strict_text(text: str) -> list[dict]:
             continue
         claims.append({
             "chunk": cells[0], "agent": cells[1], "claimed": cells[2],
-            "scope": cells[3], "branch": cells[4] if width > 4 else "",
+            "scope": cells[3], "branch": cells[4],
         })
     return claims
+
+
+_DONE_MARKER = re.compile(r"^\u2705\s+(?:\*\*)?DONE\s+\d{4}-\d{2}-\d{2}:")
+
+
+def live_claims(claims: list[dict]) -> list[dict]:
+    """The claims that are still in force: neither a `_`-prefixed placeholder
+    nor a row carrying the exact dated historical marker.
+
+    Retired = `_`-prefixed placeholder (the reader's own rule) or the exact
+    dated marker `✅ DONE YYYY-MM-DD:` / `✅ **DONE YYYY-MM-DD:` (the two forms
+    found in COLLAB.md). A bracketed `[**]` is NOT a historical form and does
+    NOT release. Branch spelling (`*-done`), lowercase "done", a scope of
+    `done`, or DONE without a date are NOT release: nothing about a row
+    releases it but the row's own id.
+
+    Defined once. The entry gate, the claim writer's authority read and the
+    edit hook all read through it, so none of them can release a row that
+    another still holds.
+    """
+    live = []
+    for claim in claims:
+        chunk = str(claim.get("chunk", "")).strip()
+        if chunk.startswith("_") or _DONE_MARKER.match(chunk):
+            continue
+        live.append(claim)
+    return live
 
 
 _CLAIM_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")

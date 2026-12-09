@@ -546,3 +546,210 @@ def test_hook_fails_closed_when_the_accepted_ref_points_at_a_non_commit(tmp_path
     (repo / ".git" / "refs" / "heads" / "main").write_text(blob + "\n", encoding="utf-8")
 
     _assert_hook_denies(tmp_path, repo)
+
+
+# ------------------------------------------ review round 6 (#102 A1, 77b49d23d)
+
+
+def _clone_with_unreadable_ref_directory(path: Path, shape: str) -> Path:
+    """A clone whose published row exists only on `origin/main`, in a
+    directory that cannot be read. `packed`: `git clone` packs the tracking
+    ref at a tip WITHOUT the row, and a later fetch writes a newer loose ref
+    beside it; git then serves the packed tip. `loose`: the tracking ref was
+    never packed, so the listing does not have it at all. (The writer's K1.)"""
+    origin, seed = path / "origin.git", path / "seed"
+    path.mkdir()
+    _git(path, "init", "-b", "main", str(seed))
+    (seed / "COLLAB.md").write_text(HEAD, encoding="utf-8")
+    _git(seed, "add", "COLLAB.md")
+    _git(seed, "commit", "-qm", "empty table")
+    _git(path, "clone", "-q", "--bare", str(seed), str(origin))
+    clone = path / "clone"
+    if shape == "loose":
+        clone.mkdir()
+        _git(clone, "init", "-b", "main")
+        (clone / "README.md").write_text("x\n", encoding="utf-8")
+        _git(clone, "add", "README.md")
+        _git(clone, "commit", "-qm", "init")
+        _git(clone, "remote", "add", "origin", str(origin))
+    else:
+        _git(path, "clone", "-q", str(origin), str(clone))
+        _git(clone, "pack-refs", "--all")
+    publish = path / "publish"
+    _git(path, "clone", "-q", str(origin), str(publish))
+    (publish / "COLLAB.md").write_text(HEAD + PUBLISHED, encoding="utf-8")
+    _git(publish, "add", "COLLAB.md")
+    _git(publish, "commit", "-qm", "publish")
+    _git(publish, "push", "-q", "origin", "main")
+    _git(clone, "fetch", "-q", "origin")
+    (clone / ".git" / "refs" / "remotes" / "origin").chmod(0o000)
+    return clone
+
+
+@pytest.mark.parametrize("shape", ["packed", "loose"])
+def test_hook_fails_closed_when_the_directory_of_the_accepted_ref_cannot_be_read(
+        tmp_path, shape):
+    """The hook-side twin of K1. Git skips a loose-ref directory it cannot
+    read without a word: it serves an older packed entry under the same
+    name, or lists nothing and the ref reads as absent. In both shapes the
+    published row vanished from the hook's view and the edit was allowed."""
+    clone = _clone_with_unreadable_ref_directory(tmp_path / shape, shape)
+    directory = clone / ".git" / "refs" / "remotes" / "origin"
+    try:
+        _assert_hook_denies(tmp_path / shape, clone)
+    finally:
+        directory.chmod(0o755)
+    # With the directory readable again the row is simply there.
+    r = _hook_in(clone, tmp_path / shape)
+    assert r.returncode == 2, r.stderr
+    assert "DURABLE CLAIM COLLISION" in r.stderr and "other_agent" in r.stderr
+
+
+def test_hook_stays_claim_free_when_the_accepted_branch_has_another_case(tmp_path):
+    """The hook-side twin of K3: on a case-insensitive filesystem a branch
+    `Main` was found by path when `refs/heads/main` was asked for, the hook
+    was told the ref could not be read, and every edit in the repository
+    was denied."""
+    repo = tmp_path / "lone"
+    repo.mkdir()
+    _git(repo, "init", "-b", "Main")
+    (repo / "README.md").write_text("x\n", encoding="utf-8")
+    _git(repo, "add", "README.md")
+    _git(repo, "commit", "-qm", "init")
+
+    r = _hook_in(repo, tmp_path)
+    assert r.returncode == 0, r.stderr
+    assert "UNREADABLE" not in r.stderr and "COLLISION" not in r.stderr
+
+
+def test_hook_fails_closed_on_a_claims_table_of_another_width(tmp_path):
+    """The hook-side twin of K4, on the accepted line and in the checkout. A
+    six-column claims table was read positionally, the fourth cell of each
+    row became the scope, and the row matched nothing: the edit passed."""
+    wide = ("| Chunk/WO | Agent | Claimed | Status | Scope | Branch |\n"
+            "|---|---|---|---|---|---|\n"
+            "| TASK-58 | other_agent | 2026-09-27 | active | scripts/lib/** | main |\n")
+    for name, accepted, checkout in (("accepted", wide, HEAD), ("checkout", HEAD, wide)):
+        repo = tmp_path / name
+        repo.mkdir()
+        _git(repo, "init", "-b", "main")
+        (repo / "COLLAB.md").write_text(accepted, encoding="utf-8")
+        _git(repo, "add", "COLLAB.md")
+        _git(repo, "commit", "-qm", "table")
+        (repo / "COLLAB.md").write_text(checkout, encoding="utf-8")
+
+        _assert_hook_denies(tmp_path, repo)
+
+
+def test_hook_fails_closed_on_a_malformed_row_on_the_accepted_line(tmp_path):
+    """The hook-side twin of K5: a wrong-width row committed on the accepted
+    line, with a healthy checkout. It is unevaluable authority there too."""
+    repo = tmp_path / "main"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    (repo / "COLLAB.md").write_text(
+        HEAD + "| TASK-58 | other_agent | 2026-09-27 | scripts/lib/** |\n", encoding="utf-8")
+    _git(repo, "add", "COLLAB.md")
+    _git(repo, "commit", "-qm", "damaged table")
+    (repo / "COLLAB.md").write_text(HEAD, encoding="utf-8")
+
+    _assert_hook_denies(tmp_path, repo)
+
+
+def test_hook_lets_an_edit_through_when_the_published_row_is_retired(tmp_path):
+    """The hook-side twin of K6. The release rule is read through the
+    accepted line: a row carrying the exact dated DONE marker does not
+    block, and the same marker without its date still does."""
+    marker = "\u2705 DONE 2026-01-01: TASK-OLD"
+    for name, row, collides in (
+            ("dated", f"| {marker} | other_agent | 2026-01-01 | scripts/lib/** | main |\n", False),
+            ("undated", "| \u2705 DONE: TASK-OLD | other_agent | 2026-01-01 | scripts/lib/** | main |\n", True)):
+        repo = tmp_path / name
+        repo.mkdir()
+        _git(repo, "init", "-b", "main")
+        (repo / "COLLAB.md").write_text(HEAD + row, encoding="utf-8")
+        _git(repo, "add", "COLLAB.md")
+        _git(repo, "commit", "-qm", "retired row")
+        (repo / "COLLAB.md").write_text(HEAD, encoding="utf-8")   # nothing readable locally
+
+        r = _hook_in(repo, tmp_path)
+        assert ("DURABLE CLAIM COLLISION" in r.stderr) is collides, r.stderr
+        assert "UNREADABLE" not in r.stderr, r.stderr
+        assert r.returncode == (2 if collides else 0), r.stderr
+
+
+def test_hook_does_not_follow_an_inherited_git_work_tree(tmp_path):
+    """The hook's own git call inherited the environment. With GIT_WORK_TREE
+    set to a plain directory the workspace resolved to that directory, which
+    has no claims, and the edit was allowed."""
+    repo = tmp_path / "main"
+    _repo_with_published_row(repo)
+    plain = tmp_path / "plain"
+    plain.mkdir()
+
+    r = _hook_in(repo, tmp_path, {"GIT_WORK_TREE": str(plain)})
+    assert r.returncode == 2, r.stderr
+    assert "DURABLE CLAIM COLLISION" in r.stderr and "other_agent" in r.stderr
+
+
+def test_hook_leaves_a_repository_with_no_commit_claim_free(tmp_path):
+    """The hook-side twin of K10: a repository that lists no ref and holds no
+    commit is new, not damaged."""
+    repo = tmp_path / "fresh"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    (repo / "COLLAB.md").write_text(HEAD, encoding="utf-8")
+
+    r = _hook_in(repo, tmp_path)
+    assert r.returncode == 0, r.stderr
+    assert "UNREADABLE" not in r.stderr and "COLLISION" not in r.stderr
+
+
+def test_hook_names_the_cause_when_the_claims_cannot_be_read(tmp_path):
+    """The refusal says what could not be evaluated. It used to report a
+    claims file that may not exist, drop the reader's reason, and point at
+    an environment override."""
+    repo = tmp_path / "main"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    (repo / "COLLAB.md").write_text(
+        HEAD + "<<<<<<< HEAD\n" + PUBLISHED + ">>>>>>> other\n", encoding="utf-8")
+    _git(repo, "add", "COLLAB.md")
+    _git(repo, "commit", "-qm", "conflicted table")
+
+    r = _hook_in(repo, tmp_path)
+    assert r.returncode == 2, r.stderr
+    assert "UNREADABLE" in r.stderr and "merge-conflict marker" in r.stderr
+    assert "AWIKI_DURABLE_CLAIMS_FILE" not in r.stderr
+
+
+def test_hook_fails_closed_when_the_accepted_table_is_not_utf8(tmp_path):
+    """The hook-side twin of K8: the accepted table is not text that can be
+    decoded, so it cannot be evaluated."""
+    repo = tmp_path / "main"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    blob = subprocess.run(
+        ["git", "hash-object", "-w", "--stdin"], cwd=repo, check=True, capture_output=True,
+        input=bytes(HEAD, "utf-8") + b"| TASK-58 | o | 2026-09-27 | scripts/\xff** | main |\n"
+    ).stdout.decode().strip()
+    _git(repo, "update-index", "--add", "--cacheinfo", f"100644,{blob},COLLAB.md")
+    _git(repo, "commit", "-qm", "not utf-8")
+    (repo / "COLLAB.md").write_text(HEAD, encoding="utf-8")
+
+    _assert_hook_denies(tmp_path, repo)
+
+
+@pytest.mark.parametrize("variable", ["GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"])
+def test_hook_ignores_inherited_git_variables_that_move_the_read(tmp_path, variable):
+    """The hook-side twin of K9: the hook process inherits a variable that
+    names another reference store or another object store."""
+    repo = tmp_path / "main"
+    _repo_with_published_row(repo)
+    elsewhere = tmp_path / "elsewhere.git"
+    _git(tmp_path, "init", "--bare", str(elsewhere))
+
+    r = _hook_in(repo, tmp_path, {
+        variable: str(elsewhere if variable == "GIT_COMMON_DIR" else tmp_path / "objects")})
+    assert r.returncode == 2, r.stderr
+    assert "DURABLE CLAIM COLLISION" in r.stderr and "other_agent" in r.stderr

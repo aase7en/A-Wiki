@@ -21,7 +21,7 @@ from datetime import date
 from pathlib import Path
 
 from .gate import entry_gate
-from .state import parse_claims
+from .state import _DONE_MARKER, live_claims, parse_claims
 
 SCHEMA = "awiki-conductor/v1"
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -310,7 +310,6 @@ def add_claim(repo_root: Path | None = None, topic: str = "",
         )
 
 
-_DONE_MARKER = re.compile(r"^\u2705\s+(?:\*\*)?DONE\s+\d{4}-\d{2}-\d{2}:")
 _SCOPE_META = re.compile(r"[*?\[]")
 _SEP_CELL = re.compile(r":?-+:?")
 
@@ -359,11 +358,15 @@ def _may_overlap(a: str, b: str) -> bool:
     return False
 
 
-def _require_scope_disjoint(root: Path, claims: list[dict], topic: str, scope: str) -> None:
+def _require_scope_disjoint(root: Path, claims: list[dict], topic: str, scope: str,
+                            agent: str = "") -> None:
     """Fail closed when scope may intersect any live claim (any owner, any task).
 
     Checks the current checkout AND the accepted line (see `_authority_claims`),
     because sibling worktrees of one repository do not see each other's rows.
+
+    A row that carries the requested task id is the requester's own only when
+    the OWNER matches. Whoever else published that id holds it, on any scope.
     """
     from .state import _scope_items
     # Every row is checked, from the checkout AND from the accepted line. Rows
@@ -379,8 +382,13 @@ def _require_scope_disjoint(root: Path, claims: list[dict], topic: str, scope: s
             raise ClaimConflict(f"scope item cannot be checked safely: {item!r}")
         requested.append(pat)
     for c in claims:
-        if c["chunk"].strip() == topic or _DONE_MARKER.match(c["chunk"].strip()):
-            continue  # own row (idempotent) or explicit historical DONE
+        chunk = c["chunk"].strip()
+        if _DONE_MARKER.match(chunk):
+            continue  # explicit historical DONE
+        if chunk == topic:
+            if agent and c["agent"].strip().lower() == agent.lower():
+                continue  # own row (idempotent)
+            raise ClaimConflict(f"'{topic}' already claimed by {c['agent']!r}")
         items = _scope_items(c["scope"])
         if not items:
             raise ClaimConflict(f"live claim {c['chunk']!r} has no scope; cannot prove disjoint")
@@ -403,10 +411,14 @@ _AUTHORITY_REFS = ("refs/remotes/origin/main", "refs/heads/main")
 #: The accepted ref resolves but carries no claims table at all.
 AUTHORITY_TABLE_ABSENT = "AUTHORITY_TABLE_ABSENT"
 
-#: Environment variables that move a Git command to another repository, or
-#: make it read this one through another object store. The authority read must
-#: describe the repository at the given root and nothing else, so a child git
-#: process does not inherit them.
+#: Environment variables that move a Git command to another repository, make
+#: it read this one through another object store, or change which repository
+#: is found from a directory that is not one. The authority read must describe
+#: the repository at the given root and nothing else, so a child git process
+#: does not inherit them. Three of them were shown to move this read when
+#: inherited (GIT_DIR, GIT_COMMON_DIR, GIT_OBJECT_DIRECTORY; S1o, K9). The
+#: others are removed on the same principle: no value was found that makes
+#: them matter for this read.
 _GIT_REDIRECTS = frozenset({
     "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
     "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE",
@@ -463,12 +475,14 @@ def _authority_claims(root: Path, *, table_absent_ok: bool = False) -> list[dict
        store that cannot be read at all makes that command fail. A store
        that lists nothing while the repository holds a commit has lost its
        references: on the reftable backend that is exactly how git answers a
-       damaged store, with no error and no ref. An authority ref is present
-       only under its exact name (the iterator skips a ref it cannot read as
-       silently as one that does not exist), and a ref that is not listed is
-       absent only if nothing exists at its own path (``rev-parse
-       --git-path``). Nothing is concluded from git's prose: it depends on
-       the locale.
+       damaged store, with no error and no ref. With loose and packed files
+       the iterator walks the ref directories and skips one it cannot read as
+       silently as a ref that does not exist, so every directory on the way
+       to an authority ref must be listable before the listing is believed.
+       An authority ref is present only under its exact name, and a ref that
+       is not listed is absent only if nothing sits at its own path
+       (``rev-parse --git-path``), under that name as spelled. Nothing is
+       concluded from git's prose: it depends on the locale.
     3. commit. The listed object is a commit (``cat-file -t``).
     4. table. The commit's tree can be LISTED (``ls-tree``). An empty listing
        of a readable tree is the one case of "no table". An entry that is not
@@ -484,13 +498,45 @@ def _authority_claims(root: Path, *, table_absent_ok: bool = False) -> list[dict
                 ["git", *args], cwd=str(root), capture_output=True, text=True,
                 encoding="utf-8", errors="strict", timeout=15,
                 env=_authority_git_env())
-        except UnicodeDecodeError as exc:
-            raise ClaimConflict(f"authority claims on {args[-1]} are not valid UTF-8") from None
+        except UnicodeDecodeError:
+            raise ClaimConflict(
+                f"CLAIM_TABLE_UNAVAILABLE: git {' '.join(args[:2])} answered "
+                "with text that is not valid UTF-8") from None
         except (OSError, subprocess.SubprocessError) as exc:
-            raise ClaimConflict(f"authority claims unavailable: {exc}") from None
+            raise ClaimConflict(f"CLAIM_TABLE_UNAVAILABLE: authority claims unavailable: {exc}") from None
 
     def _unreadable(ref: str, why: str) -> ClaimConflict:
         return ClaimConflict(f"CLAIM_TABLE_UNAVAILABLE on {ref}: {why}")
+
+    def _stored_as(ref: str) -> str:
+        """``file``, ``directory`` or ``absent``: what sits at a ref's own
+        path. Raises when that cannot be established."""
+        where = _git("rev-parse", "--git-path", ref)
+        if where.returncode != 0:
+            raise _unreadable(ref, "cannot ask where the ref is stored")
+        path = Path(where.stdout.strip())
+        if not path.is_absolute():
+            path = root / path
+        # Every directory on the way to the ref must be LISTABLE. The
+        # iterator walks them and skips one it cannot read without a word:
+        # an older packed entry is then served under the same name, or the
+        # ref is not listed at all. Nothing is concluded about the ref until
+        # each of them has answered.
+        names: list[str] = []
+        for index, directory in enumerate(path.parents[:len(ref.split("/")) - 1]):
+            try:
+                listed = os.listdir(directory)
+            except FileNotFoundError:
+                return "absent"
+            except OSError:
+                raise _unreadable(ref, "a directory that may hold the ref cannot be read")
+            if index == 0:
+                names = listed
+        # Compared as spelled. On a case-insensitive filesystem the path of
+        # `refs/heads/main` is found when only `Main` exists.
+        if path.name not in names:
+            return "absent"
+        return "directory" if os.path.isdir(path) else "file"
 
     # Step 1. Is this a Git repository at all? A plain directory (a foreign
     # workspace, a test fixture) is not a repository with a broken ref store,
@@ -526,6 +572,12 @@ def _authority_claims(root: Path, *, table_absent_ok: bool = False) -> list[dict
 
     tabular = None  # resolved on first use: are the refs kept in reftable files?
     for ref in _AUTHORITY_REFS:
+        if tabular is None:
+            fmt = _git("rev-parse", "--show-ref-format")
+            tabular = fmt.returncode == 0 and fmt.stdout.strip() == "reftable"
+        # On the reftable backend a ref has no file of its own: every table
+        # was read for the listing above, and there is nothing more to ask.
+        stored = None if tabular else _stored_as(ref)
         if ref not in tips:
             # Not listed. With loose and packed files the iterator skips a
             # ref it cannot read (an unreadable file, a file of garbage, a
@@ -533,21 +585,9 @@ def _authority_claims(root: Path, *, table_absent_ok: bool = False) -> list[dict
             # exist, and it may print a warning about a DIFFERENT, longer
             # name. So the ref's own path decides: something there that is
             # not a directory (a directory is a namespace extending the name)
-            # is a ref that exists and cannot be read. On the reftable
-            # backend a ref has no file of its own; every table was read for
-            # the listing above, and there is nothing more to ask.
-            if tabular is None:
-                fmt = _git("rev-parse", "--show-ref-format")
-                tabular = fmt.returncode == 0 and fmt.stdout.strip() == "reftable"
-            if not tabular:
-                where = _git("rev-parse", "--git-path", ref)
-                if where.returncode != 0:
-                    raise _unreadable(ref, "cannot ask where the ref is stored")
-                path = Path(where.stdout.strip())
-                if not path.is_absolute():
-                    path = root / path
-                if os.path.lexists(path) and not os.path.isdir(path):
-                    raise _unreadable(ref, "ref exists but cannot be read")
+            # is a ref that exists and cannot be read.
+            if stored == "file":
+                raise _unreadable(ref, "ref exists but cannot be read")
             continue  # no such ref: legitimately absent, try the next one
 
         # Step 3. The ref exists. From here on nothing may be mistaken for
@@ -600,12 +640,9 @@ def _authority_claims(root: Path, *, table_absent_ok: bool = False) -> list[dict
         defects = claims_table_defects(text)
         if defects:
             raise _unreadable(ref, defects[0])
-        # Same release rule as the entry gate and the claim hook, so all three
-        # readers agree on what is live: a `_`-prefixed placeholder or a row
-        # carrying the exact dated DONE marker is retired and never blocks.
-        return [c for c in rows
-                if not c["chunk"].strip().startswith("_")
-                and not _DONE_MARKER.match(c["chunk"].strip())]
+        # The same release rule as the entry gate and the claim hook, read
+        # from one definition: a retired row never blocks.
+        return live_claims(rows)
     # No accepted line carries a table: there is nothing published to overlap.
     return []
 
@@ -680,6 +717,11 @@ def _add_claim_unlocked(repo_root: Path | None = None, topic: str = "",
         raise ClaimConflict("COLLAB.md missing — claim requires the continuity table")
 
     topic = _validate_claim_scalar("task id", topic)
+    if any(character.isspace() for character in topic):
+        # The content check recognises a claim row that has been left outside
+        # the claims table by its shape, and the shape has a one-word task id.
+        # A row published under any other id would be invisible to it.
+        raise ClaimConflict("task id contains whitespace: it would not be recognised as a claim row")
     if _DONE_MARKER.match(topic):
         raise ClaimConflict("historical DONE marker is reserved")
     if topic.startswith("_") or topic.casefold() in {"chunk/wo", "lane"}:
@@ -717,7 +759,7 @@ def _add_claim_unlocked(repo_root: Path | None = None, topic: str = "",
                 f"'{topic}' branch mismatch: durable={c['branch']!r}, requested={branch!r}")
         _require_branch_ref(root, durable_branch)
         _require_checkout_branch(root, durable_branch)
-        _require_scope_disjoint(root, claims, topic, c["scope"])  # fail closed before mirror
+        _require_scope_disjoint(root, claims, topic, c["scope"], agent)  # fail closed before mirror
         from .state import ClaimLookupError, claim_generation
         try:
             generation = claim_generation(root, topic)
@@ -738,7 +780,7 @@ def _add_claim_unlocked(repo_root: Path | None = None, topic: str = "",
         raise ClaimConflict("new durable claim requires an exact branch")
     _require_branch_ref(root, branch)
     _require_checkout_branch(root, branch)
-    _require_scope_disjoint(root, claims, topic, scope)  # fail closed before any write/mirror
+    _require_scope_disjoint(root, claims, topic, scope, agent)  # fail closed before any write/mirror
     from .state import ClaimLookupError, require_complete_claim_history
     try:
         require_complete_claim_history(root)

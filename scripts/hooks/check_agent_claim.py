@@ -84,8 +84,19 @@ def is_shared_surface(path: str) -> bool:
     return p.startswith(SHARED_SURFACES)
 
 
+def _authority_env() -> dict:
+    """The child-git environment of the authority read (conductor.bridge)."""
+    sys.path.insert(0, str(REPO_ROOT))
+    from conductor.bridge import _authority_git_env
+    return _authority_git_env()
+
+
 def _git_toplevel(start: Path) -> Path | None:
-    """Return this workspace's own Git root; never cross into a parent repo."""
+    """Return this workspace's own Git root; never cross into a parent repo.
+
+    Git runs with the environment the authority read uses. Inherited, a
+    GIT_DIR or GIT_WORK_TREE resolves this workspace to another directory,
+    and a directory with no claims in it is claim-free."""
     try:
         proc = subprocess.run(
             ["git", "rev-parse", "--show-toplevel"],
@@ -95,8 +106,9 @@ def _git_toplevel(start: Path) -> Path | None:
             encoding="utf-8",
             errors="replace",
             timeout=5,
+            env=_authority_env(),
         )
-    except (OSError, subprocess.SubprocessError):
+    except Exception:
         return None
     if proc.returncode != 0 or not proc.stdout.strip():
         return None
@@ -143,20 +155,20 @@ def _durable_claims(workspace_root: Path | str | None = None) -> list[dict]:
     """
     override = os.environ.get("AWIKI_DURABLE_CLAIMS_FILE", "").strip()
     root = Path(workspace_root) if workspace_root is not None else REPO_ROOT
+    sys.path.insert(0, str(REPO_ROOT))
     local: list[dict] = []
     path = Path(override) if override else root / "COLLAB.md"
     if path.is_file():
         try:
-            sys.path.insert(0, str(REPO_ROOT))
             # Same strict reader as the durable writer: a wrong-width row is
             # unevaluable authority, never an invisible claim. A lenient read
             # once shifted a 3-cell foreign row so its scope became the
             # `claimed` column and the edit passed (fail-open).
-            from conductor.state import parse_claims_strict
-            local = _live_only(parse_claims_strict(path))
+            from conductor.state import live_claims, parse_claims_strict
+            local = live_claims(parse_claims_strict(path))
         except Exception as exc:
             raise DurableClaimsUnavailable(
-                f"existing durable claims file is unreadable/unparseable: {path}") from exc
+                f"the claims file {path} cannot be read: {exc}") from exc
     # An accepted line that carries no table yet is not an error here
     # (table_absent_ok=True): an adopted repository writes COLLAB.md before it
     # is ever committed, and a foreign repository has none at all. Those
@@ -165,33 +177,12 @@ def _durable_claims(workspace_root: Path | str | None = None) -> list[dict]:
     # closed: there is no message text that turns an unreadable table into an
     # empty one.
     try:
-        sys.path.insert(0, str(REPO_ROOT))
         from conductor import bridge as _bridge
         accepted = _bridge._authority_claims(root, table_absent_ok=True)
     except Exception as exc:
         raise DurableClaimsUnavailable(
-            f"accepted claims table is unreadable/unparseable: {exc}") from exc
+            f"the claims on the accepted line cannot be read: {exc}") from exc
     return local + accepted
-
-
-def _live_only(claims: list[dict]) -> list[dict]:
-    """Drop retired rows; never infer release from anything but the exact marker.
-
-    Retired = `_`-prefixed placeholder (the reader's own rule) or the exact
-    dated historical marker defined once in conductor.bridge._DONE_MARKER:
-    `✅ DONE YYYY-MM-DD:` or `✅ **DONE YYYY-MM-DD:` (the two forms
-    found in COLLAB.md). A bracketed `[**]` is NOT a historical form and
-    does NOT release. Branch spelling (`*-done`), lowercase "done", a scope
-    of `done`, or DONE without a date are NOT release.
-    """
-    from conductor.bridge import _DONE_MARKER
-    live = []
-    for claim in claims:
-        chunk = str(claim.get("chunk", "")).strip()
-        if chunk.startswith("_") or _DONE_MARKER.match(chunk):
-            continue
-        live.append(claim)
-    return live
 
 
 def _relative_path(file_path: str, workspace_root: Path | str | None = None) -> str:
@@ -311,16 +302,19 @@ def main() -> int:
                     f"MCP `claim_acquire` task_id=\"<WO-ID>\" agent=\"{me}\" "
                     f"scope=[...] goal=\"<done criteria>\"\n"
                 )
-    except DurableClaimsUnavailable:
-        # Existing-but-unevaluable durable authority: deny typed, fail closed.
-        # (A workspace with NO COLLAB.md stays isolated; this path fires only
-        # when a durable claims file exists and cannot be read/parsed.)
+    except DurableClaimsUnavailable as exc:
+        # Durable authority that exists and cannot be evaluated: deny typed,
+        # fail closed. The reason is the reader's, passed on as it is, so the
+        # repair is a matter of reading it. (A workspace with NO COLLAB.md
+        # stays isolated; this path fires only when claims exist and cannot
+        # be read.)
         sys.stderr.write(
-            "🛑 DURABLE_CLAIMS_UNREADABLE — existing durable claims file cannot be\n"
-            "  read/parsed, so claim ownership cannot be evaluated; failing closed.\n\n"
-            f"  file : {file_path}\n"
-            "  fix  : repair the durable claims file (encoding/format), or point\n"
-            "         AWIKI_DURABLE_CLAIMS_FILE at the correct workspace file.\n"
+            "🛑 DURABLE_CLAIMS_UNREADABLE — the durable claims cannot be read,\n"
+            "  so claim ownership cannot be evaluated; failing closed.\n\n"
+            f"  file  : {file_path}\n"
+            f"  cause : {exc}\n"
+            "  fix   : repair what the cause names (the claims table, or the\n"
+            "         repository state that holds it).\n"
         )
         return 2
     return 0

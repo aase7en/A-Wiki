@@ -1522,11 +1522,12 @@ class TestSharedWorktreeScenarios:
             loose.chmod(0o644)
 
     def test_s1i_unreadable_root_tree_is_not_an_absent_table(self, tmp_path):
-        """Fail closed. The tree probe `rev-parse --verify <ref>:COLLAB.md` is
-        three-way, and only ONE of its codes means absent: 0 the tree has the
-        path, 1 the tree genuinely lacks it, anything else (128) the tree
-        itself could not be read. A corrupt root tree gave 128, was treated as
-        "no table", and left the workspace claim-free."""
+        """Fail closed. "No table" is concluded only from a tree that can be
+        LISTED. Here the accepted commit's root tree is corrupt, so nothing
+        can be read from that commit: no listing, and therefore no absence.
+        The probe this reader used, `rev-parse --verify <ref>:COLLAB.md`,
+        could not tell this from a deleted path (it exits 128 here and 1 for
+        a path that was never there), and the workspace was left claim-free."""
         import subprocess
         from conductor.bridge import ClaimConflict, _authority_claims
         root, other = self._shared_repo(tmp_path)
@@ -2093,3 +2094,266 @@ class TestSharedWorktreeScenarios:
             self._claim(root, topic="T-A", agent="zcode", scope="scripts/**",
                         branch="feature/other")
         self._assert_one_row(root)
+
+    # ---- review round 6, at 77b49d23d. K1-K3 close three states in which a
+    # published claim read as absent or an ordinary repository read as broken;
+    # K4, K5 and K8 give three refusals of the reader the test they lacked;
+    # K6, K9 and K10 pin behaviour that was true and unproven. Every state is
+    # proven again through the real hook script in
+    # tests/test_check_agent_claim_strict.py, except a git that does not
+    # answer (K8), which exists only when git's answer is replaced. K2 and K7
+    # are rules of the writer.
+
+    def _clone_with_unreadable_ref_directory(self, path, shape):
+        """A clone whose published row exists only on `origin/main`, in a
+        directory that cannot be read. `packed`: `git clone` packs the
+        tracking ref at a tip WITHOUT the row, and a later fetch writes a
+        newer loose ref beside it; git then serves the packed tip. `loose`:
+        the tracking ref was never packed, so the listing does not have it
+        at all and it reads as absent."""
+        origin, seed = path / "origin.git", path / "seed"
+        path.mkdir()
+        _run_git(path, "init", "-b", "main", str(seed))
+        (seed / "COLLAB.md").write_text(self.HEAD, encoding="utf-8")
+        for args in (["add", "COLLAB.md"], ["commit", "-qm", "empty table"]):
+            _run_git(seed, *args)
+        _run_git(path, "clone", "--quiet", "--bare", str(seed), str(origin))
+        clone = path / "clone"
+        if shape == "loose":
+            clone.mkdir()
+            _run_git(clone, "init", "-b", "main")
+            (clone / "README.md").write_text("x\n", encoding="utf-8")
+            for args in (["add", "README.md"], ["commit", "-qm", "init"]):
+                _run_git(clone, *args)
+            _run_git(clone, "remote", "add", "origin", str(origin))
+        else:
+            _run_git(path, "clone", "--quiet", str(origin), str(clone))
+            _run_git(clone, "pack-refs", "--all")
+        publish = path / "publish"
+        _run_git(path, "clone", "--quiet", str(origin), str(publish))
+        (publish / "COLLAB.md").write_text(
+            self.HEAD + "| T-A | zcode | 2026-12-02 | scripts/** | main |\n", encoding="utf-8")
+        for args in (["add", "COLLAB.md"], ["commit", "-qm", "publish T-A"],
+                     ["push", "--quiet", "origin", "main"]):
+            _run_git(publish, *args)
+        _run_git(clone, "fetch", "--quiet", "origin")
+        (clone / ".git" / "refs" / "remotes" / "origin").chmod(0o000)
+        return clone
+
+    def test_k1_a_ref_directory_that_cannot_be_read_is_not_an_absent_or_stale_ref(
+            self, tmp_path):
+        """Fail closed. Git's ref iterator walks the loose refs directory by
+        directory and skips one it cannot read without a word. With
+        `refs/remotes/origin` unreadable the published row is gone from the
+        listing: git serves an OLDER packed entry under the same name, or
+        lists nothing and the ref reads as absent. Both left the writer and
+        the hook a checkout with no claim on `scripts/**`, and the overlap
+        was granted. The directories on the way to a ref must be listable
+        before anything is concluded from the listing."""
+        from conductor.bridge import ClaimConflict, _authority_claims
+        for shape in ("packed", "loose"):
+            clone = self._clone_with_unreadable_ref_directory(tmp_path / shape, shape)
+            directory = clone / ".git" / "refs" / "remotes" / "origin"
+            try:
+                for view in (dict(), dict(table_absent_ok=True)):   # writer, hook
+                    with pytest.raises(ClaimConflict,
+                                       match="directory that may hold the ref cannot be read"):
+                        _authority_claims(clone, **view)
+                if shape == "packed":                 # a checkout that can claim
+                    with pytest.raises(ClaimConflict, match="directory that may hold the ref"):
+                        self._claim(clone, topic="T-B", agent="zcode", scope="scripts/x.py")
+                    assert "T-B" not in (clone / "COLLAB.md").read_text(encoding="utf-8")
+            finally:
+                directory.chmod(0o755)
+            # The row was there all along: only the directory was unreadable.
+            assert [c["chunk"] for c in _authority_claims(clone)] == ["T-A"]
+
+    def test_k2_a_task_id_that_is_published_cannot_be_claimed_by_another_owner(
+            self, tmp_path):
+        """A row is the requester's own only when the OWNER matches. The
+        scope fence skipped every row that carried the requested task id,
+        whoever had published it: a second agent could write the same id
+        over a published claim, on the same scope, and the first owner's
+        own re-claim was then refused. The fence takes the owner into
+        account, and a published row under that id belongs to its owner."""
+        from conductor.bridge import ClaimConflict
+        root, other = self._shared_repo(tmp_path)
+        self._publish_on_main(root)
+        before = (other / "COLLAB.md").read_bytes()
+
+        for scope in ("scripts/lib/x.py", "docs/**"):
+            with pytest.raises(ClaimConflict, match="'T-A' already claimed by 'zcode'"):
+                self._claim(other, topic="T-A", agent="bob", scope=scope,
+                            branch="feature/other")
+        assert (other / "COLLAB.md").read_bytes() == before
+
+        # Not tighter than that: the owner's own published row is still theirs.
+        assert self._claim(other, topic="T-A", agent="ZCode", scope="scripts/**",
+                           branch="feature/other")["claimed"] is True
+
+    def test_k3_another_spelling_of_the_accepted_branch_is_not_that_branch(
+            self, tmp_path):
+        """The reader was over-tight here. On a case-insensitive filesystem
+        a ref file `refs/heads/Main` is found when `refs/heads/main` is asked
+        for by path, so a repository whose accepted branch is spelled with
+        another case was told its ref existed and could not be read: every
+        claim refused and every gated edit denied. The listing decides, and
+        it knows only exact names."""
+        from conductor.bridge import _authority_claims
+        lone = tmp_path / "lone"
+        lone.mkdir()
+        _run_git(lone, "init", "-b", "Main")
+        (lone / "COLLAB.md").write_text(self.HEAD, encoding="utf-8")
+        for args in (["add", "COLLAB.md"], ["commit", "-qm", "seed"]):
+            _run_git(lone, *args)
+
+        assert _authority_claims(lone) == []
+        assert _authority_claims(lone, table_absent_ok=True) == []
+        assert self._claim(lone, topic="T-A", agent="zcode", scope="src/**",
+                           branch="Main")["claimed"] is True
+
+    def test_k4_a_claims_table_of_another_width_is_not_evaluated(self, tmp_path):
+        """Fail closed on the header. The claims table has five columns, and
+        every reader takes the scope from the fourth and the branch from the
+        fifth. A table with six columns was accepted and read positionally:
+        the fourth cell of each row, a status here, became the scope, and the
+        published claim matched nothing. A table whose header has another
+        width is not a table this code can evaluate."""
+        from conductor.bridge import ClaimConflict, _authority_claims
+        wide = {
+            "six": "| Chunk/WO | Agent | Claimed | Status | Scope | Branch |\n"
+                   "|---|---|---|---|---|---|\n"
+                   "| T-A | zcode | 2026-12-02 | active | scripts/** | main |\n",
+            "four": "| Chunk/WO | Agent | Claimed | Scope |\n|---|---|---|---|\n"
+                    "| T-A | zcode | 2026-12-02 | scripts/** |\n",
+        }
+        for name, table in wide.items():
+            lone = self._repo_with_committed_table(tmp_path / name, table)
+
+            with pytest.raises(ClaimConflict, match="claims header at line 1 has "):
+                _authority_claims(lone)                          # writer
+            with pytest.raises(ClaimConflict, match="claims header at line 1 has "):
+                _authority_claims(lone, table_absent_ok=True)    # hook
+
+    def test_k5_a_malformed_row_on_the_accepted_line_is_not_read_as_no_claims(
+            self, tmp_path):
+        """Fail closed on a row. A wrong-width row is unevaluable authority
+        wherever it is committed. The tests that came before this one broke
+        the row in the checkout only; here the checkout is healthy and the
+        damage is on the accepted line, and a claim that overlaps the row
+        must still be refused."""
+        from conductor.bridge import ClaimConflict, _authority_claims
+        table = self.HEAD + "| T-A | zcode | 2026-12-02 | scripts/** |\n"   # four cells
+        lone = self._repo_with_committed_table(tmp_path / "lone", table)
+        (lone / "COLLAB.md").write_text(self.HEAD, encoding="utf-8")
+
+        with pytest.raises(ClaimConflict,
+                           match="CLAIM_TABLE_UNAVAILABLE on refs/heads/main: "
+                                 "CLAIM_TABLE_MALFORMED: line 3"):
+            _authority_claims(lone)                              # writer
+        with pytest.raises(ClaimConflict, match="CLAIM_TABLE_MALFORMED: line 3"):
+            _authority_claims(lone, table_absent_ok=True)        # hook
+        with pytest.raises(ClaimConflict, match="CLAIM_TABLE_MALFORMED: line 3"):
+            self._claim(lone, topic="T-B", agent="zcode", scope="scripts/x.py")
+        assert "T-B" not in (lone / "COLLAB.md").read_text(encoding="utf-8")
+
+    def test_k6_a_retired_row_on_the_accepted_line_does_not_block(self, tmp_path):
+        """The release rule, read through the accepted line. A row is retired
+        by a `_`-prefixed placeholder or by the exact dated DONE marker, and
+        nothing else: a claim on the scope of a retired row is granted, and a
+        DONE row without a date still blocks. Nothing readable is left in the
+        checkout, so the accepted line alone decides."""
+        from conductor.bridge import ClaimConflict, _authority_claims
+        marker = "\u2705 DONE 2026-01-01: T-OLD"
+        retired = {
+            "dated_done": f"| {marker} | zcode | 2026-01-01 | scripts/** | main |\n",
+            "placeholder": "| _T-OLD | zcode | 2026-01-01 | scripts/** | main |\n",
+        }
+        for name, row in retired.items():
+            lone = self._repo_with_committed_table(tmp_path / name, self.HEAD + row)
+            (lone / "COLLAB.md").write_text(self.HEAD, encoding="utf-8")
+
+            assert _authority_claims(lone) == []
+            assert self._claim(lone, topic="T-A", agent="zcode",
+                               scope="scripts/x.py")["claimed"] is True
+
+        undated = self.HEAD + "| \u2705 DONE: T-OLD | zcode | 2026-01-01 | scripts/** | main |\n"
+        lone = self._repo_with_committed_table(tmp_path / "undated", undated)
+        (lone / "COLLAB.md").write_text(self.HEAD, encoding="utf-8")
+        assert [c["chunk"] for c in _authority_claims(lone)] == ["\u2705 DONE: T-OLD"]
+        with pytest.raises(ClaimConflict, match="scope overlaps live claim"):
+            self._claim(lone, topic="T-A", agent="zcode", scope="scripts/x.py")
+
+    def test_k7_a_task_id_with_whitespace_cannot_be_published(self, tmp_path):
+        """The writer must not publish a row the content check cannot see.
+        A claim row is recognised outside the claims table by its shape, and
+        the shape has a one-word task id: a row published under an id with a
+        space in it would be         invisible to that check. (A tab was already refused, as a control
+        character.)"""
+        from conductor.bridge import ClaimConflict
+        root, _other = self._shared_repo(tmp_path)
+
+        for topic in ("T A", "T\u00a0A", "T\tA"):
+            with pytest.raises(ClaimConflict, match="task id contains"):
+                self._claim(root, topic=topic, agent="zcode", scope="src/**")
+
+    def test_k8_a_git_answer_that_cannot_be_used_is_a_labelled_refusal(
+            self, tmp_path, monkeypatch):
+        """Every refusal of the authority read carries the same label, so a
+        caller cannot mistake one for a missing table. Two answers are not
+        text at all: output that is not UTF-8, and no answer (git cannot be
+        started, or does not answer in time)."""
+        from conductor.bridge import ClaimConflict, _authority_claims
+        lone = tmp_path / "lone"
+        lone.mkdir()
+        _run_git(lone, "init", "-b", "main")
+        blob = subprocess.run(
+            ["git", "hash-object", "-w", "--stdin"], cwd=lone, check=True,
+            capture_output=True, input=bytes(self.HEAD, "utf-8")
+            + b"| T-A | zcode | 2026-12-02 | scripts/\xff** | main |\n").stdout.decode().strip()
+        _run_git(lone, "update-index", "--add", "--cacheinfo", f"100644,{blob},COLLAB.md")
+        _run_git(lone, "commit", "-qm", "a table that is not UTF-8")
+
+        with pytest.raises(ClaimConflict, match="^CLAIM_TABLE_UNAVAILABLE: .*UTF-8"):
+            _authority_claims(lone)                              # writer
+        with pytest.raises(ClaimConflict, match="^CLAIM_TABLE_UNAVAILABLE: .*UTF-8"):
+            _authority_claims(lone, table_absent_ok=True)        # hook
+
+        for silence in (OSError("git could not be started"),
+                        subprocess.TimeoutExpired(["git", "for-each-ref"], 15)):
+            def no_answer(*args, _silence=silence, **kwargs):
+                raise _silence
+            monkeypatch.setattr(subprocess, "run", no_answer)
+            for view in (dict(), dict(table_absent_ok=True)):
+                with pytest.raises(ClaimConflict, match="^CLAIM_TABLE_UNAVAILABLE: .*unavailable"):
+                    _authority_claims(lone, **view)
+
+    @pytest.mark.parametrize("variable", ["GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"])
+    def test_k9_inherited_git_variables_that_move_the_read_are_not_inherited(
+            self, tmp_path, monkeypatch, variable):
+        """S1o covers GIT_DIR. These two move the read in the other two ways
+        the environment can: GIT_COMMON_DIR names another reference store,
+        GIT_OBJECT_DIRECTORY another object store. Inherited, each showed the
+        reader a repository with no such commit."""
+        from conductor.bridge import _authority_claims
+        root, other = self._shared_repo(tmp_path)
+        self._publish_on_main(root)
+        elsewhere = tmp_path / "elsewhere.git"
+        _run_git(tmp_path, "init", "--bare", str(elsewhere))
+        monkeypatch.setenv(
+            variable, str(elsewhere if variable == "GIT_COMMON_DIR" else tmp_path / "objects"))
+
+        assert [c["chunk"] for c in _authority_claims(other)] == ["T-A"]
+        assert [c["chunk"] for c in _authority_claims(other, table_absent_ok=True)] == ["T-A"]
+
+    def test_k10_a_repository_with_no_commit_has_nothing_published(self, tmp_path):
+        """The one repository that lists no ref and holds no commit: it is
+        new, not damaged, and has nothing published to overlap with."""
+        from conductor.bridge import _authority_claims
+        lone = tmp_path / "lone"
+        lone.mkdir()
+        _run_git(lone, "init", "-b", "main")
+        (lone / "COLLAB.md").write_text(self.HEAD, encoding="utf-8")
+
+        assert _authority_claims(lone) == []
+        assert _authority_claims(lone, table_absent_ok=True) == []
