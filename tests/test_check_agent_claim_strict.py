@@ -410,3 +410,132 @@ def test_hook_fails_closed_on_a_damaged_reftable_store(tmp_path):
         stored.write_bytes(b"")
 
     _assert_hook_denies(tmp_path, repo)
+
+
+# ----------------- the remaining unreadable states, decided by the real hook.
+# The work order makes end-to-end binding for every scenario that changes what
+# the hook decides, so each state the writer tests prove at the reader is put
+# in front of the hook script itself.
+
+def test_hook_fails_closed_when_a_tracking_ref_points_nowhere(tmp_path):
+    """The hook-side twin of S1m: the tracking ref of a real clone is made a
+    symbol whose target does not exist. The iterator lists nothing for it,
+    so the reader used to move on and find no accepted line in the clone."""
+    origin, clone = tmp_path / "origin.git", tmp_path / "clone"
+    _git(tmp_path, "init", "--bare", "-b", "main", str(origin))
+    seed = tmp_path / "seed"
+    _repo_with_published_row(seed)
+    _git(seed, "remote", "add", "origin", str(origin))
+    _git(seed, "push", "-q", "origin", "main")
+    _git(tmp_path, "clone", "-q", str(origin), str(clone))
+    (clone / "COLLAB.md").write_text(HEAD, encoding="utf-8")
+    _git(clone, "symbolic-ref", "refs/remotes/origin/main", "refs/heads/nope")
+
+    _assert_hook_denies(tmp_path, clone)
+
+
+def test_hook_stays_claim_free_when_a_namespace_sits_under_the_tracking_name(tmp_path):
+    """The hook-side twin of S1k: `refs/remotes/origin/main/fix-x` exists and
+    `origin/main` does not. The name is a directory, not an unreadable ref,
+    and the hook must not deny every edit in such a repository."""
+    repo = tmp_path / "lone"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    (repo / "README.md").write_text("x\n", encoding="utf-8")
+    _git(repo, "add", "README.md")
+    _git(repo, "commit", "-qm", "init")
+    _git(repo, "update-ref", "refs/remotes/origin/main/fix-x", "HEAD")
+
+    r = _hook_in(repo, tmp_path)
+    assert r.returncode == 0, r.stderr
+    assert "UNREADABLE" not in r.stderr and "COLLISION" not in r.stderr
+
+
+def test_hook_still_sees_the_published_row_beside_a_broken_longer_name(tmp_path):
+    """The hook-side twin of S1n: a stray ref `refs/heads/main/fix-x` cannot be
+    read, and `main` itself is healthy and carries a published row. A warning
+    about the longer name must not condemn the shorter one: the hook must
+    still find the row and block on it."""
+    repo = tmp_path / "main"
+    _repo_with_published_row(repo)
+    _git(repo, "pack-refs", "--all")
+    stray = repo / ".git" / "refs" / "heads" / "main" / "fix-x"
+    stray.parent.mkdir(parents=True)
+    stray.write_text("not-a-ref\n", encoding="utf-8")
+
+    r = _hook_in(repo, tmp_path)
+    assert r.returncode == 2, r.stderr
+    assert "DURABLE CLAIM COLLISION" in r.stderr and "other_agent" in r.stderr
+
+
+def test_hook_fails_closed_when_the_accepted_table_is_a_directory(tmp_path):
+    """The hook-side twin of S1r."""
+    repo = tmp_path / "main"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    (repo / "COLLAB.md").mkdir()
+    (repo / "COLLAB.md" / "inner.md").write_text(HEAD, encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "table is a directory")
+
+    _assert_hook_denies(tmp_path, repo)
+
+
+def test_hook_fails_closed_when_the_accepted_table_is_a_symlink(tmp_path):
+    """The hook-side twin of S1s: the accepted table is a symlink to a file
+    that holds a published row. The link is not followed."""
+    repo = tmp_path / "main"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    (repo / "docs").mkdir()
+    (repo / "docs" / "COLLAB.md").write_text(HEAD + PUBLISHED, encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "seed")
+    target = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=repo,
+                            input="docs/COLLAB.md", capture_output=True,
+                            text=True, check=True).stdout.strip()
+    _git(repo, "update-index", "--add", "--cacheinfo", f"120000,{target},COLLAB.md")
+    _git(repo, "commit", "-qm", "table is a symlink")
+
+    _assert_hook_denies(tmp_path, repo)
+
+
+def test_hook_fails_closed_on_claim_rows_outside_the_recognised_table(tmp_path):
+    """The hook-side twin of S1u: one edited header cell, and the published
+    row sits outside the table the strict reader recognises. It was dropped
+    without a word, and the hook called the workspace claim-free."""
+    repo = tmp_path / "main"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    (repo / "COLLAB.md").write_text(
+        "| Chunk / WO | Agent | Claimed | Scope | Branch / PR |\n"
+        "|---|---|---|---|---|\n" + PUBLISHED, encoding="utf-8")
+    _git(repo, "add", "COLLAB.md")
+    _git(repo, "commit", "-qm", "header edited")
+
+    _assert_hook_denies(tmp_path, repo)
+
+
+def test_hook_fails_closed_when_the_workspace_repository_cannot_be_resolved(tmp_path):
+    """The hook-side twin of S1v: a linked worktree whose `.git` link points
+    nowhere. Git answers "not a git repository", the same as for a plain
+    directory, and the hook took that for a workspace without claims."""
+    root, other = tmp_path / "main", tmp_path / "other"
+    _repo_with_published_row(root)
+    _git(root, "worktree", "add", "-b", "feature/other", str(other))
+    (other / "COLLAB.md").write_text(HEAD, encoding="utf-8")
+    (other / ".git").write_text("gitdir: /nonexistent/gitdir\n", encoding="utf-8")
+
+    _assert_hook_denies(tmp_path, other)
+
+
+def test_hook_fails_closed_when_the_accepted_ref_points_at_a_non_commit(tmp_path):
+    """The hook-side twin of S1w: the accepted ref points at a file. Git's own
+    writer refuses to put one there, so the ref file is written by hand."""
+    repo = tmp_path / "main"
+    _repo_with_published_row(repo)
+    blob = subprocess.run(["git", "rev-parse", "main:COLLAB.md"], cwd=repo,
+                          check=True, capture_output=True, text=True).stdout.strip()
+    (repo / ".git" / "refs" / "heads" / "main").write_text(blob + "\n", encoding="utf-8")
+
+    _assert_hook_denies(tmp_path, repo)
