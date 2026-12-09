@@ -124,7 +124,7 @@ def _parse_claims_strict_text(text: str) -> list[dict]:
         if len(cells) != width:
             raise ClaimLookupError(
                 f"CLAIM_TABLE_MALFORMED: line {_number}, expected {width} cells, got {len(cells)}")
-        if all(re.fullmatch(r":?-+:?", cell) for cell in cells):
+        if all(_SEP_CELL.fullmatch(cell) for cell in cells):
             continue
         if cells[0].startswith("_"):
             continue
@@ -162,21 +162,29 @@ def live_claims(claims: list[dict]) -> list[dict]:
     return live
 
 
-_CLAIM_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_SEP_CELL = re.compile(r":?-+:?")
 
 
 def _claim_shaped(cells: list[str]) -> bool:
     """Whether table cells have the shape of a claim row, whichever table
     they sit in: five cells, a task id (one word) in the first, an owner, a
-    date or nothing in the third, and a scope."""
+    scope, and anything at all in the third.
+
+    The third cell is the date a claim was taken, and a row is a claim
+    whatever it holds: an ISO date, nothing, ``today`` (the spelling the
+    entry gate itself suggests) or a typo. Recognising only an ISO date or an
+    empty cell left a hand-typed row outside the table unreported, and the
+    scope it claimed was granted (K11). A separator row is not a claim row.
+    """
     if len(cells) != 5 or not cells[1] or not cells[3] or cells[0].startswith("_"):
         return False
     if any(character.isspace() for character in cells[0]):
         return False
-    return not cells[2] or bool(_CLAIM_DATE.fullmatch(cells[2]))
+    return not all(_SEP_CELL.fullmatch(cell) for cell in cells)
 
 
-def claims_table_defects(text: str) -> list[str]:
+def claims_table_defects(text: str,
+                         table: str = "the accepted claims table") -> list[str]:
     """Reasons why a COLLAB.md must not be read as "no claims".
 
     The strict reader finds the claims table by the exact spelling of its
@@ -187,20 +195,27 @@ def claims_table_defects(text: str) -> list[str]:
     reader returns the rows it still sees without a word about the rest.
     This check tells the two apart. It only reports; the caller decides what
     to do with a report.
+
+    ``table`` names the table in the report: the accepted line's by default,
+    or ``"the checkout's claims table"`` for a reader of the working copy.
     """
     defects: list[str] = []
     for number, line in enumerate(text.splitlines(), 1):
         stripped = line.strip()
         if stripped.startswith("<<<<<<< ") or stripped.startswith(">>>>>>> "):
-            defects.append(
-                f"the accepted claims table carries a merge-conflict marker at line {number}")
+            defects.append(f"{table} carries a merge-conflict marker at line {number}")
     # Row by row, not by comparing totals: rows that are still counted can
     # outnumber the ones that were dropped.
-    outside = [number for number, cells, width in _table_rows(text)
+    try:
+        rows = list(_table_rows(text))
+    except ClaimLookupError as exc:
+        # A claims header of another width: no row under it can be evaluated.
+        return defects + [f"{table} cannot be read as a claims table: {exc}"]
+    outside = [number for number, cells, width in rows
                if not width and _claim_shaped(cells)]
     if outside:
         defects.append(
-            f"{len(outside)} claim-shaped row(s) in the accepted claims table lie "
+            f"{len(outside)} claim-shaped row(s) in {table} lie "
             f"outside a recognised claims table (first at line {outside[0]})")
     return defects
 

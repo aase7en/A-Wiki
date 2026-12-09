@@ -1296,6 +1296,49 @@ def _crash_before_mirror(**_kwargs):
     raise OSError("crash before mirror")
 
 
+def _clone_with_a_published_tracking_ref(path, shape="packed", row=None):
+    """A real clone whose claims table carries one row only on `origin/main`.
+
+    `row` is the published row, with its header unless it continues one; the
+    default is `T-A` (scripts/**) by zcode. `packed`: `git clone` packs the
+    tracking ref at a tip WITHOUT the row, and a later fetch writes a newer
+    loose ref beside it; git then serves the packed tip. `loose`: the
+    tracking ref was never packed, so the listing does not have it at all
+    and it reads as absent. In both shapes the fetched tip is the loose file
+    `.git/refs/remotes/origin/main`. `path` must not exist yet. One
+    definition for the reader and writer tests in this module and for the
+    hook twins in tests/test_check_agent_claim_strict.py."""
+    head = TestSharedWorktreeScenarios.HEAD
+    origin, seed = path / "origin.git", path / "seed"
+    path.mkdir()
+    _run_git(path, "init", "-b", "main", str(seed))
+    (seed / "COLLAB.md").write_text(TestSharedWorktreeScenarios.HEAD, encoding="utf-8")
+    for args in (["add", "COLLAB.md"], ["commit", "-qm", "empty table"]):
+        _run_git(seed, *args)
+    _run_git(path, "clone", "--quiet", "--bare", str(seed), str(origin))
+    clone = path / "clone"
+    if shape == "loose":
+        clone.mkdir()
+        _run_git(clone, "init", "-b", "main")
+        (clone / "README.md").write_text("x\n", encoding="utf-8")
+        for args in (["add", "README.md"], ["commit", "-qm", "init"]):
+            _run_git(clone, *args)
+        _run_git(clone, "remote", "add", "origin", str(origin))
+    else:
+        _run_git(path, "clone", "--quiet", str(origin), str(clone))
+        _run_git(clone, "pack-refs", "--all")
+    publish = path / "publish"
+    _run_git(path, "clone", "--quiet", str(origin), str(publish))
+    (publish / "COLLAB.md").write_text(
+        row if row is not None else
+        head + "| T-A | zcode | 2026-12-02 | scripts/** | main |\n", encoding="utf-8")
+    for args in (["add", "COLLAB.md"], ["commit", "-qm", "publish T-A"],
+                 ["push", "--quiet", "origin", "main"]):
+        _run_git(publish, *args)
+    _run_git(clone, "fetch", "--quiet", "origin")
+    return clone
+
+
 class TestSharedWorktreeScenarios:
     """#102 A1 scenarios the V3.3 candidate does not exercise, driven through
     REAL linked Git worktrees of one repository, and through real clones of a
@@ -2104,42 +2147,6 @@ class TestSharedWorktreeScenarios:
     # answer (K8), which exists only when git's answer is replaced. K2 and K7
     # are rules of the writer.
 
-    def _clone_with_unreadable_ref_directory(self, path, shape):
-        """A clone whose published row exists only on `origin/main`, in a
-        directory that cannot be read. `packed`: `git clone` packs the
-        tracking ref at a tip WITHOUT the row, and a later fetch writes a
-        newer loose ref beside it; git then serves the packed tip. `loose`:
-        the tracking ref was never packed, so the listing does not have it
-        at all and it reads as absent."""
-        origin, seed = path / "origin.git", path / "seed"
-        path.mkdir()
-        _run_git(path, "init", "-b", "main", str(seed))
-        (seed / "COLLAB.md").write_text(self.HEAD, encoding="utf-8")
-        for args in (["add", "COLLAB.md"], ["commit", "-qm", "empty table"]):
-            _run_git(seed, *args)
-        _run_git(path, "clone", "--quiet", "--bare", str(seed), str(origin))
-        clone = path / "clone"
-        if shape == "loose":
-            clone.mkdir()
-            _run_git(clone, "init", "-b", "main")
-            (clone / "README.md").write_text("x\n", encoding="utf-8")
-            for args in (["add", "README.md"], ["commit", "-qm", "init"]):
-                _run_git(clone, *args)
-            _run_git(clone, "remote", "add", "origin", str(origin))
-        else:
-            _run_git(path, "clone", "--quiet", str(origin), str(clone))
-            _run_git(clone, "pack-refs", "--all")
-        publish = path / "publish"
-        _run_git(path, "clone", "--quiet", str(origin), str(publish))
-        (publish / "COLLAB.md").write_text(
-            self.HEAD + "| T-A | zcode | 2026-12-02 | scripts/** | main |\n", encoding="utf-8")
-        for args in (["add", "COLLAB.md"], ["commit", "-qm", "publish T-A"],
-                     ["push", "--quiet", "origin", "main"]):
-            _run_git(publish, *args)
-        _run_git(clone, "fetch", "--quiet", "origin")
-        (clone / ".git" / "refs" / "remotes" / "origin").chmod(0o000)
-        return clone
-
     def test_k1_a_ref_directory_that_cannot_be_read_is_not_an_absent_or_stale_ref(
             self, tmp_path):
         """Fail closed. Git's ref iterator walks the loose refs directory by
@@ -2152,8 +2159,9 @@ class TestSharedWorktreeScenarios:
         before anything is concluded from the listing."""
         from conductor.bridge import ClaimConflict, _authority_claims
         for shape in ("packed", "loose"):
-            clone = self._clone_with_unreadable_ref_directory(tmp_path / shape, shape)
+            clone = _clone_with_a_published_tracking_ref(tmp_path / shape, shape)
             directory = clone / ".git" / "refs" / "remotes" / "origin"
+            directory.chmod(0o000)
             try:
                 for view in (dict(), dict(table_absent_ok=True)):   # writer, hook
                     with pytest.raises(ClaimConflict,
@@ -2198,7 +2206,10 @@ class TestSharedWorktreeScenarios:
         for by path, so a repository whose accepted branch is spelled with
         another case was told its ref existed and could not be read: every
         claim refused and every gated edit denied. The listing decides, and
-        it knows only exact names."""
+        it knows only exact names. Red against the old code only on a
+        case-insensitive filesystem, which is what macOS and Windows give; on
+        a case-sensitive one the old code passed here too, so this test
+        cannot fail there."""
         from conductor.bridge import _authority_claims
         lone = tmp_path / "lone"
         lone.mkdir()
@@ -2288,14 +2299,16 @@ class TestSharedWorktreeScenarios:
         """The writer must not publish a row the content check cannot see.
         A claim row is recognised outside the claims table by its shape, and
         the shape has a one-word task id: a row published under an id with a
-        space in it would be         invisible to that check. (A tab was already refused, as a control
-        character.)"""
+        space in it would be invisible to that check. A tab is refused too,
+        by an older guard; each refusal is asserted by its own message."""
         from conductor.bridge import ClaimConflict
         root, _other = self._shared_repo(tmp_path)
 
-        for topic in ("T A", "T\u00a0A", "T\tA"):
-            with pytest.raises(ClaimConflict, match="task id contains"):
+        for topic in ("T A", "T\u00a0A"):
+            with pytest.raises(ClaimConflict, match="task id contains whitespace"):
                 self._claim(root, topic=topic, agent="zcode", scope="src/**")
+        with pytest.raises(ClaimConflict, match="task id contains table/control characters"):
+            self._claim(root, topic="T\tA", agent="zcode", scope="src/**")
 
     def test_k8_a_git_answer_that_cannot_be_used_is_a_labelled_refusal(
             self, tmp_path, monkeypatch):
@@ -2357,3 +2370,160 @@ class TestSharedWorktreeScenarios:
 
         assert _authority_claims(lone) == []
         assert _authority_claims(lone, table_absent_ok=True) == []
+
+    # ---- review round 7, at 1862cb247. K11 and K12 close two states in which
+    # a live row still read as absent: a claim typed with a date cell the
+    # content check did not recognise, and a symbolic link at a ref's own
+    # path. K13 and K14 are rules of the writer and K15 of the entry gate,
+    # for the checkout's own table. K11 and K12 are proven again through the
+    # real hook script in tests/test_check_agent_claim_strict.py.
+
+    @pytest.mark.parametrize("date_cell", [
+        "today", "2026-12-02T09:30", "2026-12-02 (PR #108)", "12/02/2026", "-", "n/a"])
+    def test_k11_a_hidden_row_is_not_read_as_absent_whatever_its_date_cell(
+            self, tmp_path, date_cell):
+        """Fail closed on the shape of a row, whatever its third cell holds.
+        The content check recognised a claim row outside the claims table by
+        an ISO date, or an empty third cell. A row typed with `today` (the
+        spelling the entry gate itself suggests), a date with a time, or a
+        placeholder, and left outside the table by a stray line or by an
+        edited header cell, was dropped without a word, and the writer
+        granted its scope."""
+        from conductor.bridge import ClaimConflict, _authority_claims
+        edited = ("| Chunk / WO | Agent | Claimed | Scope | Branch / PR |\n"
+                  "|---|---|---|---|---|\n")
+        for name, table in (("stray", self.HEAD + "a note typed inside the table\n"),
+                            ("edited_header", edited)):
+            lone = self._repo_with_committed_table(
+                tmp_path / name,
+                table + f"| T-A | zcode | {date_cell} | scripts/** | main |\n")
+            (lone / "COLLAB.md").write_text(self.HEAD, encoding="utf-8")
+
+            for view in (dict(), dict(table_absent_ok=True)):   # writer, hook
+                with pytest.raises(ClaimConflict, match="outside a recognised claims table"):
+                    _authority_claims(lone, **view)
+            with pytest.raises(ClaimConflict, match="outside a recognised claims table"):
+                self._claim(lone, topic="T-B", agent="zcode", scope="scripts/x.py")
+            assert "T-B" not in (lone / "COLLAB.md").read_text(encoding="utf-8")
+
+    def test_k11b_nothing_but_a_claim_row_has_the_shape_of_one(self, tmp_path):
+        """The other side of K11. The rule is about shape, so it must not
+        catch what is not a claim row: a separator row left outside the
+        table, or a row of another five-column table whose first cell is
+        more than one word. Neither makes the table unevaluable."""
+        from conductor.state import claims_table_defects
+        # A paragraph, not a blank line: a blank line does not end the table
+        # for the strict reader.
+        text = (self.HEAD
+                + "\nThe table ends at this paragraph.\n"
+                + "|---|---|---|---|---|\n"
+                + "| Phase A0 (publication) | integrator | 2026-12-07 | COLLAB.md | main |\n")
+
+        assert claims_table_defects(text) == []
+
+    @pytest.mark.parametrize("target", ["../../heads/main", ""])
+    def test_k12_a_symbolic_link_at_a_ref_path_is_neither_followed_nor_absent(
+            self, tmp_path, target):
+        """Fail closed. Git creates no symbolic link at a ref's own path. A
+        link put there by hand was followed: to another ref, and the reader
+        was served that ref's older commit, which has no published row; or to
+        an empty directory, and the ref read as absent. In both shapes the
+        writer granted the published scope."""
+        from conductor.bridge import ClaimConflict, _authority_claims
+        clone = _clone_with_a_published_tracking_ref(tmp_path / "clone", "packed")
+        loose = clone / ".git" / "refs" / "remotes" / "origin" / "main"
+        assert loose.is_file()                    # the fetched tip, with the row
+        loose.unlink()
+        if target:
+            loose.symlink_to(target)              # the clone's own `main`: the seed commit
+        else:
+            empty = tmp_path / "empty"
+            empty.mkdir()
+            loose.symlink_to(empty, target_is_directory=True)
+
+        for view in (dict(), dict(table_absent_ok=True)):       # writer, hook
+            with pytest.raises(ClaimConflict, match="symbolic link"):
+                _authority_claims(clone, **view)
+        with pytest.raises(ClaimConflict, match="symbolic link"):
+            self._claim(clone, topic="T-B", agent="zcode", scope="scripts/x.py")
+        assert "T-B" not in (clone / "COLLAB.md").read_text(encoding="utf-8")
+
+    def test_k13_a_task_id_that_differs_from_a_published_one_only_in_case_is_refused(
+            self, tmp_path):
+        """A rule of the writer, extended to the accepted line. An id that
+        differs from a row of the checkout only by case was already refused.
+        The same row published on the accepted line and absent from the
+        checkout was not: a second live claim appeared whose id differed from
+        the first only by case."""
+        from conductor.bridge import ClaimConflict
+        root, other = self._shared_repo(tmp_path)
+        self._publish_on_main(root)                              # T-A, by zcode
+        before = (other / "COLLAB.md").read_bytes()
+
+        with pytest.raises(ClaimConflict,
+                           match="case mismatch: durable='T-A', requested='t-a'"):
+            self._claim(other, topic="t-a", agent="bob", scope="docs/**",
+                        branch="feature/other")
+        assert (other / "COLLAB.md").read_bytes() == before
+
+    @pytest.mark.parametrize("damage", ["a stray line", "a conflict marker"])
+    def test_k14_a_row_hidden_in_the_checkout_table_cannot_be_overlapped(
+            self, tmp_path, damage):
+        """A rule of the writer, for the checkout's own table. The content
+        check ran on the accepted line only. With a stray line or a conflict
+        marker between the header and a row of the checkout, that row was
+        invisible to every reader of the table, and the writer granted a
+        claim on its scope and wrote the new row into the damaged file."""
+        from conductor.bridge import ClaimConflict
+        root, _other = self._shared_repo(tmp_path)
+        between = ("a note typed inside the table\n" if damage == "a stray line"
+                   else "<<<<<<< HEAD\n")
+        (root / "COLLAB.md").write_text(
+            self.HEAD + between + "| T-A | zcode | 2026-12-02 | scripts/** | main |\n",
+            encoding="utf-8")
+        before = (root / "COLLAB.md").read_bytes()
+
+        with pytest.raises(ClaimConflict, match="^CLAIM_TABLE_UNAVAILABLE"):
+            self._claim(root, topic="T-B", agent="zcode", scope="scripts/x.py")
+        assert (root / "COLLAB.md").read_bytes() == before
+
+    def test_k15_the_entry_gate_does_not_pass_a_topic_over_a_hidden_row(self, tmp_path):
+        """The entry gate reads the checkout's table and nothing else. With a
+        stray line between the header and a row it saw only the rows before
+        the damage, so a topic that collided with the hidden row was passed.
+        A table that cannot be evaluated in full is a NO-GO, never a claim
+        set that happens to be empty."""
+        from conductor.gate import entry_gate
+        root, _other = self._shared_repo(tmp_path)
+        (root / "COLLAB.md").write_text(
+            self.HEAD + "a note typed inside the table\n"
+            + "| T-A | zcode | 2026-12-02 | scripts/** | t-a |\n", encoding="utf-8")
+
+        verdict = entry_gate(root, topic="T-A", agent="bob")
+
+        assert verdict["verdict"] == "NO-GO"
+        assert verdict["checks"]["collab_read"] is False
+
+    def test_k16_a_retired_row_in_the_checkout_does_not_block_a_claim_on_its_scope(
+            self, tmp_path):
+        """The release rule of the writer's scope fence, for a row of the
+        checkout. The fence kept a rule of its own for a retired row. It
+        reads the one definition now, the same the gate and the hook read, so
+        a dated DONE row in the checkout still releases its scope to a new
+        claim, and a DONE row without a date still holds it."""
+        from conductor.bridge import ClaimConflict
+        lone = self._repo_with_committed_table(tmp_path / "lone", self.HEAD)
+        (lone / "COLLAB.md").write_text(
+            self.HEAD + "| \u2705 DONE 2026-01-01: T-OLD | zcode | 2026-01-01 | scripts/** | main |\n",
+            encoding="utf-8")
+
+        assert self._claim(lone, topic="T-A", agent="zcode",
+                           scope="scripts/x.py")["claimed"] is True
+
+        (lone / "COLLAB.md").write_text(
+            self.HEAD + "| \u2705 DONE: T-OLD | zcode | 2026-01-01 | scripts/** | main |\n",
+            encoding="utf-8")
+        before = (lone / "COLLAB.md").read_bytes()
+        with pytest.raises(ClaimConflict, match="scope overlaps live claim"):
+            self._claim(lone, topic="T-B", agent="zcode", scope="scripts/x.py")
+        assert (lone / "COLLAB.md").read_bytes() == before

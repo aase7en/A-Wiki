@@ -19,6 +19,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.test_conductor import _clone_with_a_published_tracking_ref
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 HOOK = REPO_ROOT / "scripts" / "hooks" / "check_agent_claim.py"
 
@@ -171,7 +173,14 @@ def test_hook_rejects_stale_checkout_view_of_a_published_claim(tmp_path):
     assert "DURABLE CLAIM COLLISION" in r.stderr and "other_agent" in r.stderr
 
 
-def _hook_in(repo: Path, tmp_path: Path, extra_env: dict | None = None) -> subprocess.CompletedProcess:
+def _hook_in(repo: Path, tmp_path: Path, extra_env: dict | None = None,
+             file_path: str = "scripts/lib/foo.py",
+             payload_cwd: str | None = None,
+             process_cwd: str | None = None) -> subprocess.CompletedProcess:
+    """Run the real hook script on one Edit. `payload_cwd` is the directory
+    the harness reports for the edit when that is not the repository;
+    `process_cwd` is the directory the hook process itself runs in when that
+    differs (a harness may start a hook from anywhere)."""
     env = dict(os.environ)
     env.pop("HOOK_SKIP", None)
     env.pop("AWIKI_CLAIM_GATE", None)
@@ -179,12 +188,12 @@ def _hook_in(repo: Path, tmp_path: Path, extra_env: dict | None = None) -> subpr
     env["AWIKI_AGENT"] = "tester"
     env["AWIKI_CLAIMS_STORE"] = str(tmp_path / "claims.json")
     env.update(extra_env or {})
-    payload = {"tool_name": "Edit", "tool_input": {"file_path": "scripts/lib/foo.py"},
-               "cwd": str(repo)}
+    payload = {"tool_name": "Edit", "tool_input": {"file_path": file_path},
+               "cwd": payload_cwd or str(repo)}
     return subprocess.run(
         [sys.executable, str(HOOK)], input=json.dumps(payload),
         capture_output=True, text=True, encoding="utf-8", errors="replace",
-        env=env, cwd=str(repo), timeout=30)
+        env=env, cwd=process_cwd or str(repo), timeout=30)
 
 
 def _repo_on_main(path: Path, with_uncommitted_collab: bool) -> None:
@@ -553,35 +562,10 @@ def test_hook_fails_closed_when_the_accepted_ref_points_at_a_non_commit(tmp_path
 
 def _clone_with_unreadable_ref_directory(path: Path, shape: str) -> Path:
     """A clone whose published row exists only on `origin/main`, in a
-    directory that cannot be read. `packed`: `git clone` packs the tracking
-    ref at a tip WITHOUT the row, and a later fetch writes a newer loose ref
-    beside it; git then serves the packed tip. `loose`: the tracking ref was
-    never packed, so the listing does not have it at all. (The writer's K1.)"""
-    origin, seed = path / "origin.git", path / "seed"
-    path.mkdir()
-    _git(path, "init", "-b", "main", str(seed))
-    (seed / "COLLAB.md").write_text(HEAD, encoding="utf-8")
-    _git(seed, "add", "COLLAB.md")
-    _git(seed, "commit", "-qm", "empty table")
-    _git(path, "clone", "-q", "--bare", str(seed), str(origin))
-    clone = path / "clone"
-    if shape == "loose":
-        clone.mkdir()
-        _git(clone, "init", "-b", "main")
-        (clone / "README.md").write_text("x\n", encoding="utf-8")
-        _git(clone, "add", "README.md")
-        _git(clone, "commit", "-qm", "init")
-        _git(clone, "remote", "add", "origin", str(origin))
-    else:
-        _git(path, "clone", "-q", str(origin), str(clone))
-        _git(clone, "pack-refs", "--all")
-    publish = path / "publish"
-    _git(path, "clone", "-q", str(origin), str(publish))
-    (publish / "COLLAB.md").write_text(HEAD + PUBLISHED, encoding="utf-8")
-    _git(publish, "add", "COLLAB.md")
-    _git(publish, "commit", "-qm", "publish")
-    _git(publish, "push", "-q", "origin", "main")
-    _git(clone, "fetch", "-q", "origin")
+    directory that cannot be read (the writer's K1). The clone itself comes
+    from the one definition shared with tests/test_conductor.py; the caller
+    makes the directory readable again."""
+    clone = _clone_with_a_published_tracking_ref(path, shape, row=HEAD + PUBLISHED)
     (clone / ".git" / "refs" / "remotes" / "origin").chmod(0o000)
     return clone
 
@@ -609,7 +593,8 @@ def test_hook_stays_claim_free_when_the_accepted_branch_has_another_case(tmp_pat
     """The hook-side twin of K3: on a case-insensitive filesystem a branch
     `Main` was found by path when `refs/heads/main` was asked for, the hook
     was told the ref could not be read, and every edit in the repository
-    was denied."""
+    was denied. Red against the old code only on a case-insensitive
+    filesystem; on a case-sensitive one the old code passed here too."""
     repo = tmp_path / "lone"
     repo.mkdir()
     _git(repo, "init", "-b", "Main")
@@ -654,6 +639,10 @@ def test_hook_fails_closed_on_a_malformed_row_on_the_accepted_line(tmp_path):
     (repo / "COLLAB.md").write_text(HEAD, encoding="utf-8")
 
     _assert_hook_denies(tmp_path, repo)
+    # The refusal is the reader's own verdict on that row. With the guard
+    # that gives it removed the hook denies as well, through an exception it
+    # catches on the way; only this message tells the two apart.
+    assert "CLAIM_TABLE_MALFORMED: line 5" in _hook_in(repo, tmp_path).stderr
 
 
 def test_hook_lets_an_edit_through_when_the_published_row_is_retired(tmp_path):
@@ -753,3 +742,168 @@ def test_hook_ignores_inherited_git_variables_that_move_the_read(tmp_path, varia
         variable: str(elsewhere if variable == "GIT_COMMON_DIR" else tmp_path / "objects")})
     assert r.returncode == 2, r.stderr
     assert "DURABLE CLAIM COLLISION" in r.stderr and "other_agent" in r.stderr
+
+
+# ------------------------------------------ review round 7 (#102 A1, 1862cb247)
+
+
+@pytest.mark.parametrize("date_cell", ["today", "n/a"])
+def test_hook_fails_closed_on_a_hidden_row_with_an_unrecognised_date(tmp_path, date_cell):
+    """The hook-side twin of K11. A published row whose third cell is not an
+    ISO date, and that a stray line has left outside the claims table, was
+    not recognised as a claim row: the table read as healthy and empty, and
+    an edit inside the published scope was allowed."""
+    repo = tmp_path / "main"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    (repo / "COLLAB.md").write_text(
+        HEAD + "a note typed inside the table\n"
+        + f"| TASK-58 | other_agent | {date_cell} | scripts/lib/** | main |\n",
+        encoding="utf-8")
+    _git(repo, "add", "COLLAB.md")
+    _git(repo, "commit", "-qm", "damaged table")
+    (repo / "COLLAB.md").write_text(HEAD, encoding="utf-8")   # nothing readable locally
+
+    _assert_hook_denies(tmp_path, repo)
+    assert "claim-shaped row" in _hook_in(repo, tmp_path).stderr
+
+
+@pytest.mark.parametrize("target", ["../../heads/main", ""])
+def test_hook_fails_closed_when_a_symbolic_link_sits_at_the_accepted_ref_path(
+        tmp_path, target):
+    """The hook-side twin of K12. The tracking ref's own path is a symbolic
+    link, put there by hand. Git follows it to another ref and serves an
+    older commit without the published row, or, for a link to an empty
+    directory, lists nothing for the ref. The edit inside the published scope
+    was allowed in both shapes."""
+    clone = _clone_with_a_published_tracking_ref(
+        tmp_path / "clone", "packed", row=HEAD + PUBLISHED)
+    loose = clone / ".git" / "refs" / "remotes" / "origin" / "main"
+    assert loose.is_file()
+    loose.unlink()
+    if target:
+        loose.symlink_to(target)               # the clone's own `main`: the seed commit
+    else:
+        empty = tmp_path / "empty"
+        empty.mkdir()
+        loose.symlink_to(empty, target_is_directory=True)
+
+    _assert_hook_denies(tmp_path, clone)
+
+
+@pytest.mark.parametrize("between", ["a note typed inside the table\n", "<<<<<<< HEAD\n"])
+def test_hook_fails_closed_when_the_checkout_table_hides_a_row(tmp_path, between):
+    """The checkout's own table is read by the same content rule as the
+    accepted line. A row that a stray line or a conflict marker had left
+    outside the table was invisible: the hook saw the rows before the damage
+    and allowed an edit inside the hidden row's scope. The accepted line is
+    healthy here; the damage is in the checkout."""
+    repo = tmp_path / "main"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    (repo / "COLLAB.md").write_text(HEAD, encoding="utf-8")
+    _git(repo, "add", "COLLAB.md")
+    _git(repo, "commit", "-qm", "empty table")
+    (repo / "COLLAB.md").write_text(HEAD + between + PUBLISHED, encoding="utf-8")
+
+    _assert_hook_denies(tmp_path, repo)
+    assert "the checkout's claims table" in _hook_in(repo, tmp_path).stderr
+
+
+@pytest.mark.parametrize("scope, path", [
+    ("Scripts/**", "scripts/lib/foo.py"),      # the scope was published in another case
+    ("scripts/**", "Scripts/lib/foo.py"),      # the edit is spelled in another case
+])
+def test_hook_covers_a_path_as_the_writer_does_whatever_the_case(tmp_path, scope, path):
+    """The writer compares a scope with a path in lower case on both sides,
+    so it refuses a claim under `scripts/lib/**` on a path spelled
+    `Scripts/lib/y.py`, and the other way round. The hook compared them as
+    spelled and allowed the edit the writer would have refused to grant."""
+    repo = tmp_path / "main"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    (repo / "COLLAB.md").write_text(
+        HEAD + f"| TASK-58 | other_agent | 2026-09-27 | {scope} | main |\n", encoding="utf-8")
+    _git(repo, "add", "COLLAB.md")
+    _git(repo, "commit", "-qm", "publish")
+    (repo / "COLLAB.md").write_text(HEAD, encoding="utf-8")
+
+    r = _hook_in(repo, tmp_path, file_path=path)
+    assert r.returncode == 2, r.stderr
+    assert "DURABLE CLAIM COLLISION" in r.stderr and "other_agent" in r.stderr
+
+
+def test_hook_checks_the_path_an_edit_lands_on_however_it_is_spelled(tmp_path):
+    """A relative path with `..` in it, and an absolute path given while the
+    harness reports a directory outside the repository, were matched as
+    spelled against the published scopes and matched nothing. The edit lands
+    on one path whatever its spelling: the hook resolves it first, against
+    the workspace the harness reports and not against the directory the hook
+    process happens to run in, and takes the workspace from the file when
+    the reported directory is not in it."""
+    repo = tmp_path / "main"
+    _repo_with_published_row(repo)
+    target = repo / "scripts" / "lib" / "foo.py"
+    target.parent.mkdir(parents=True)
+    target.write_text("x\n", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+
+    r = _hook_in(repo, tmp_path, file_path="docs/../scripts/lib/foo.py",
+                 process_cwd=str(outside))
+    assert r.returncode == 2, r.stderr
+    assert "DURABLE CLAIM COLLISION" in r.stderr, r.stderr
+    r = _hook_in(repo, tmp_path, file_path=str(target), payload_cwd=str(outside))
+    assert r.returncode == 2, r.stderr
+    assert "DURABLE CLAIM COLLISION" in r.stderr, r.stderr
+
+
+def test_hook_reads_the_claims_once_per_edit(tmp_path, monkeypatch):
+    """An edit on a shared surface with no claim of the caller's own read the
+    claims twice: once for another owner's claim and once for the caller's
+    own. One read is eight git processes in this fixture, so such an edit
+    started seventeen and an ordinary edit nine. The claims are read once
+    per edit now, whatever the surface, and the process counts of the two
+    edits are equal."""
+    import importlib.util as ilu
+    import io
+    spec = ilu.spec_from_file_location("claim_hook_reads_once", HOOK)
+    mod = ilu.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    repo = tmp_path / "main"
+    _repo_with_published_row(repo)
+    started: list[str] = []
+    reads: list[int] = []
+    real_run = subprocess.run
+    real_read = mod._durable_claims
+
+    def counting_run(*args, **kwargs):
+        if args and args[0] and args[0][0] == "git":
+            started.append(args[0][1])
+        return real_run(*args, **kwargs)
+
+    def counting_read(*args, **kwargs):
+        reads.append(1)
+        return real_read(*args, **kwargs)
+
+    for name in ("HOOK_SKIP", "AWIKI_CLAIM_GATE", "AWIKI_DURABLE_CLAIMS_FILE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AWIKI_AGENT", "tester")
+    monkeypatch.setenv("AWIKI_CLAIMS_STORE", str(tmp_path / "claims.json"))
+    monkeypatch.setattr(subprocess, "run", counting_run)
+    monkeypatch.setattr(mod, "_durable_claims", counting_read)
+
+    def edit(path: str) -> int:
+        started.clear()
+        reads.clear()
+        payload = {"tool_name": "Edit", "tool_input": {"file_path": path}, "cwd": str(repo)}
+        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+        return mod.main()
+
+    assert edit("README.md") == 0                       # an ordinary file
+    assert len(reads) == 1
+    ordinary = len(started)
+    assert ordinary > 0
+    assert edit("skills/new/SKILL.md") == 0        # a shared surface, no claim of its own
+    assert len(reads) == 1
+    assert len(started) == ordinary

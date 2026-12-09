@@ -367,9 +367,11 @@ def _require_scope_disjoint(root: Path, claims: list[dict], topic: str, scope: s
 
     A row that carries the requested task id is the requester's own only when
     the OWNER matches. Whoever else published that id holds it, on any scope.
+    So does an id that differs from it only by case: two claims that readers
+    cannot tell apart.
     """
-    from .state import _scope_items
-    # Every row is checked, from the checkout AND from the accepted line. Rows
+    from .state import _scope_items, live_claims
+    # Every row is checked, from the checkout AND the accepted line. Rows
     # are NOT deduplicated by task id: a same-id row with a narrower scope in a
     # stale checkout must never hide the accepted line's wider, published scope.
     # Checking a row that is present in both twice is harmless; skipping one is
@@ -383,8 +385,13 @@ def _require_scope_disjoint(root: Path, claims: list[dict], topic: str, scope: s
         requested.append(pat)
     for c in claims:
         chunk = c["chunk"].strip()
-        if _DONE_MARKER.match(chunk):
-            continue  # explicit historical DONE
+        if chunk != topic and chunk.lower() == topic.lower():
+            # The checkout's rows are refused for this before the lock is
+            # taken; a published row is refused here (K13).
+            raise ClaimConflict(
+                f"exact task id case mismatch: durable={chunk!r}, requested={topic!r}")
+        if not live_claims([c]):
+            continue  # retired: the one release rule the gate and the hook read too
         if chunk == topic:
             if agent and c["agent"].strip().lower() == agent.lower():
                 continue  # own row (idempotent)
@@ -481,7 +488,9 @@ def _authority_claims(root: Path, *, table_absent_ok: bool = False) -> list[dict
        to an authority ref must be listable before the listing is believed.
        An authority ref is present only under its exact name, and a ref that
        is not listed is absent only if nothing sits at its own path
-       (``rev-parse --git-path``), under that name as spelled. Nothing is
+       (``rev-parse --git-path``), under that name as spelled. A symbolic
+       link at that path is refused: git creates none there, and one put
+       there by hand is followed, to another ref or to nothing. Nothing is
        concluded from git's prose: it depends on the locale.
     3. commit. The listed object is a commit (``cat-file -t``).
     4. table. The commit's tree can be LISTED (``ls-tree``). An empty listing
@@ -510,7 +519,8 @@ def _authority_claims(root: Path, *, table_absent_ok: bool = False) -> list[dict
 
     def _stored_as(ref: str) -> str:
         """``file``, ``directory`` or ``absent``: what sits at a ref's own
-        path. Raises when that cannot be established."""
+        path. Raises when that cannot be established, and for a symbolic
+        link."""
         where = _git("rev-parse", "--git-path", ref)
         if where.returncode != 0:
             raise _unreadable(ref, "cannot ask where the ref is stored")
@@ -536,6 +546,12 @@ def _authority_claims(root: Path, *, table_absent_ok: bool = False) -> list[dict
         # `refs/heads/main` is found when only `Main` exists.
         if path.name not in names:
             return "absent"
+        # Git creates no symbolic link at a ref's own path. One put there by
+        # hand is followed: to another ref, and an older commit is served
+        # under this name; to an empty directory, and the ref is gone
+        # without a word. Neither is a ref this reader can evaluate (K12).
+        if os.path.islink(path):
+            raise _unreadable(ref, "a symbolic link sits at the ref's own path")
         return "directory" if os.path.isdir(path) else "file"
 
     # Step 1. Is this a Git repository at all? A plain directory (a foreign
@@ -651,8 +667,10 @@ def _locate_claims_region(collab: Path):
     """Read-only. Return (lines keepends, insert_at, bom, newline, raw, claims).
     Rejects: !=1 claims header, header !=5 cols, missing/non-adjacent separator,
     wrong-width rows, blank lines inside region, a table resuming after the
-    region, or disagreement with parse_claims_strict."""
-    from .state import ClaimLookupError, _parse_claims_strict_text
+    region, disagreement with parse_claims_strict, and a claim-shaped row
+    left outside the table by a stray line or a conflict marker."""
+    from .state import (ClaimLookupError, _parse_claims_strict_text,
+                        claims_table_defects)
     try:
         raw = collab.read_bytes()
         text = raw.decode("utf-8-sig")
@@ -670,6 +688,14 @@ def _locate_claims_region(collab: Path):
     h = headers[0]
     if len(_cells(lines[h])) != 5 or h + 1 >= len(lines) or not lines[h + 1].strip().startswith("|"):
         raise ClaimConflict("CLAIM_TABLE_MALFORMED: 5-column claims header with separator required")
+    # The same content rule as the accepted line, for the checkout's own
+    # table. A stray line or a conflict marker between the separator and a
+    # row leaves that row outside the recognised table, where neither this
+    # reader nor the strict one counts it: the scope it claims was granted,
+    # and the new row written into the damaged file (K14).
+    defects = claims_table_defects(text, "the checkout's claims table")
+    if defects:
+        raise ClaimConflict(f"CLAIM_TABLE_UNAVAILABLE: {defects[0]}")
     sep = _cells(lines[h + 1])
     if len(sep) != 5 or not all(_SEP_CELL.fullmatch(c) for c in sep):
         raise ClaimConflict("CLAIM_TABLE_MALFORMED: separator must follow claims header directly")
@@ -731,8 +757,9 @@ def _add_claim_unlocked(repo_root: Path | None = None, topic: str = "",
         raise ClaimConflict("durable claim requires a named agent/owner")
     scope = _validate_claim_scope(scope, allow_placeholder=True)
     branch = _validate_claim_scalar("branch", branch, allow_placeholder=True)
-    # Strict table read + placement under the writer lock; lenient parse_claims
-    # is no longer consulted for any durable decision.
+    # Strict table read + placement under the writer lock. The lenient read in
+    # `add_claim` only pre-checks, before the lock; from here on every durable
+    # decision is made on the strict read.
     lines, insert_at, bom, newline, preimage, claims = _locate_claims_region(collab)
     exact_matches = [c for c in claims if c["chunk"].strip() == topic]
     if len(exact_matches) > 1:

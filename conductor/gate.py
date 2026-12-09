@@ -10,7 +10,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from .state import ClaimLookupError, list_branches, live_claims, parse_claims_strict
+from .state import (ClaimLookupError, _parse_claims_strict_text,
+                    claims_table_defects, list_branches, live_claims)
 
 
 def _slug(topic: str) -> str:
@@ -25,16 +26,24 @@ def entry_gate(repo_root: Path | None = None, topic: str = "",
     # hook, both from conductor.state. Unevaluable authority (wrong-width row
     # or header, bad encoding) is a NO-GO, never an empty claim set; a retired
     # row (exact dated DONE marker or a `_`-prefixed placeholder) is not a
-    # live conflict.
+    # live conflict. The table is read ONCE: the claims and the verdict on
+    # the table's shape are taken from the same bytes.
     collab_ok = True
     claims: list[dict] = []
     if collab.is_file():
         try:
-            claims = parse_claims_strict(collab)
-        except ClaimLookupError:
+            text = collab.read_text(encoding="utf-8-sig")
+            claims = _parse_claims_strict_text(text)
+            # The same content rule as the writer and the hook. A row that a
+            # stray line or a conflict marker has left outside the recognised
+            # table is a claim this gate cannot afford to ignore: passing the
+            # topic would send an agent onto a scope that is taken (K15).
+            defects = claims_table_defects(text, "the checkout's claims table")
+        except (ClaimLookupError, OSError, UnicodeError):
             collab_ok = False
         else:
             claims = live_claims(claims)
+            collab_ok = not defects
     branches = list_branches(root)
 
     topic_slug = _slug(topic)

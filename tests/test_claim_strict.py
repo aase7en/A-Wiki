@@ -176,6 +176,20 @@ def test_malformed_header_refuses(tmp_path, header):
         state.parse_claims_strict(collab)
 
 
+def test_defects_report_a_header_of_another_width_instead_of_raising():
+    """`claims_table_defects` only reports. On a claims header with other
+    than five columns it raised instead, and a caller that asked it alone
+    got an exception where it expected a verdict. The tracked template
+    `templates/work-orders/COLLAB.md` has such a header."""
+    text = "| Chunk/WO | Agent | Claimed | Scope (files) |\n|---|---|---|---|\n" + ROW
+    defects = state.claims_table_defects(text)
+    assert len(defects) == 1
+    assert "the accepted claims table cannot be read as a claims table" in defects[0]
+    assert "4 cells, expected 5" in defects[0]
+    assert state.claims_table_defects(text, "the checkout's claims table") == [
+        defects[0].replace("the accepted claims table", "the checkout's claims table")]
+
+
 @pytest.mark.parametrize("old,new,error", [
     ("| owner |", "| unknown |", "OWNER_UNBOUND"),
     ("conductor/**", "/private/**", "SCOPE_UNSAFE"),
