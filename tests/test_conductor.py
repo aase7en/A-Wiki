@@ -1278,6 +1278,21 @@ class TestSharedWorktreeScenarios:
     """
     HEAD = "| Chunk/WO | Agent | Claimed | Scope | Branch / PR |\n|---|---|---|---|---|\n"
 
+    @pytest.fixture(autouse=True)
+    def _isolated_claim_cache(self, tmp_path, monkeypatch):
+        """Keep this class's claims out of the shared same-machine cache.
+
+        The writer's cache mirror resolves `.tmp/agent-claims.json` of the
+        canonical checkout and ignores `claims_store` for it, so without this
+        the fixture rows leak into the operator's real cache and block other
+        agents' hooks (observed: `Durable claim mirror: T-A`, scope scripts/**).
+        """
+        sys.path.insert(0, str(REPO_ROOT / "scripts" / "lib"))
+        import agent_claims
+        monkeypatch.setattr(agent_claims, "_STORE", tmp_path / "agent-claims.json")
+        yield
+        monkeypatch.undo()
+
     def _shared_repo(self, tmp_path):
         """One repository, a committed claims table, and a second linked worktree."""
         import subprocess
