@@ -211,3 +211,32 @@ def test_hook_leaves_a_workspace_with_no_accepted_table_claim_free(tmp_path):
         r = _hook_in(repo, tmp_path)
         assert r.returncode == 0, f"{label}: {r.stderr}"
         assert "UNREADABLE" not in r.stderr and "COLLISION" not in r.stderr, label
+
+
+def test_hook_fails_closed_on_an_accepted_table_that_exists_but_cannot_be_read(tmp_path):
+    """The other side of the distinction above. "No table yet" leaves a
+    workspace claim-free; "a table that exists and cannot be read" fails
+    closed. It is decided from the committed tree, never from the blob. The
+    blob object is deleted here, so a blob-based probe cannot tell this from a
+    path that was never there, and the hook used to report no claims."""
+    repo = tmp_path / "main"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.email", "n")
+    _git(repo, "config", "user.name", "T")
+    (repo / "COLLAB.md").write_text(
+        HEAD + "| TASK-58 | other_agent | 2026-09-27 | scripts/lib/** | main |\n",
+        encoding="utf-8")
+    _git(repo, "add", "COLLAB.md")
+    _git(repo, "commit", "-qm", "publish")
+    blob = subprocess.run(["git", "rev-parse", "main:COLLAB.md"], cwd=repo,
+                          check=True, capture_output=True, text=True).stdout.strip()
+    (repo / ".git" / "objects" / blob[:2] / blob[2:]).unlink()
+    # Leave NO readable copy of the row in the checkout: otherwise the hook
+    # finds the local row first and blocks with a COLLISION, which would prove
+    # the wrong thing. The accepted line must be the only place it exists.
+    (repo / "COLLAB.md").write_text(HEAD, encoding="utf-8")
+
+    r = _hook_in(repo, tmp_path)
+    assert r.returncode == 2, r.stderr
+    assert "UNREADABLE" in r.stderr

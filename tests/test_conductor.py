@@ -1439,6 +1439,29 @@ class TestSharedWorktreeScenarios:
         assert self._claim(lone, topic="T-A", agent="zcode", scope="src/**",
                            branch="develop")["claimed"] is True
 
+    def test_s1g_table_that_exists_but_cannot_be_read_is_not_treated_as_absent(
+            self, tmp_path):
+        """Fail closed. "No table yet" and "a table I cannot read" are decided
+        from the committed TREE, never from the blob. The blob object is
+        deleted here, so the tree still names the path while nothing can read
+        it. A blob-based probe cannot tell that from a deleted path: measured
+        on this state, `git cat-file -e` exits 1, the same code it gives for a
+        path that was never there, and the old helper reported no table."""
+        import subprocess
+        from conductor.bridge import ClaimConflict, _authority_claims
+        root, other = self._shared_repo(tmp_path)
+        self._publish_on_main(root)
+        blob = subprocess.run(["git", "rev-parse", "main:COLLAB.md"], cwd=root,
+                              check=True, capture_output=True, text=True).stdout.strip()
+        (root / ".git" / "objects" / blob[:2] / blob[2:]).unlink()
+
+        with pytest.raises(ClaimConflict, match="CLAIM_TABLE_UNAVAILABLE"):
+            _authority_claims(other)
+        with pytest.raises(ClaimConflict, match="CLAIM_TABLE_UNAVAILABLE"):
+            self._claim(other, topic="T-B", agent="zcode",
+                        scope="scripts/x.py", branch="feature/other")
+        assert "T-B" not in (other / "COLLAB.md").read_text(encoding="utf-8")
+
     def test_s2_crash_after_publish_converges_on_the_durable_row(self, tmp_path, monkeypatch):
         root, _other = self._shared_repo(tmp_path)
         store = root / "mirror.json"

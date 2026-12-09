@@ -465,10 +465,16 @@ def _authority_claims(root: Path, *, table_absent_ok: bool = False) -> list[dict
             raise _unreadable(ref, "ref exists but its commit cannot be resolved")
         proc = _git("show", f"{ref}:COLLAB.md")
         if proc.returncode != 0:
+            # The read failed. Is the table ABSENT, or present but unreadable?
+            # Ask the tree, never the blob: `rev-parse <ref>:<path>` answers from
+            # the committed tree, so it says "present" for a corrupt blob, an
+            # unreadable blob, and a blob that a partial clone cannot fetch.
+            # (`cat-file -e` needs the blob, and reports all three of those as
+            # missing, which made an unreadable table look like none at all.)
             why = "cannot read the accepted claims table"
-            missing = _git("cat-file", "-e", f"{ref}:COLLAB.md")
-            if missing.returncode == 0:
-                raise _unreadable(ref, why)  # the path exists; reading it failed
+            present = _git("rev-parse", "--verify", "--quiet", f"{ref}:COLLAB.md")
+            if present.returncode == 0:
+                raise _unreadable(ref, why)  # the tree has it; reading it failed
             if not table_absent_ok:
                 raise ClaimConflict(f"{AUTHORITY_TABLE_ABSENT} on {ref}: {why}")
             continue  # an accepted line with no table yet has nothing to overlap
