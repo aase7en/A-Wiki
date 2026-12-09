@@ -403,6 +403,36 @@ _AUTHORITY_REFS = ("refs/remotes/origin/main", "refs/heads/main")
 #: The accepted ref resolves but carries no claims table at all.
 AUTHORITY_TABLE_ABSENT = "AUTHORITY_TABLE_ABSENT"
 
+#: Environment variables that move a Git command to another repository, or
+#: make it read this one through another object store. The authority read must
+#: describe the repository at the given root and nothing else, so a child git
+#: process does not inherit them.
+_GIT_REDIRECTS = frozenset({
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE",
+    "GIT_REPLACE_REF_BASE", "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM", "GIT_PREFIX", "GIT_IMPLICIT_WORK_TREE",
+})
+
+
+def _authority_git_env() -> dict:
+    """The child-process environment for reading the accepted line."""
+    env = {key: value for key, value in os.environ.items() if key not in _GIT_REDIRECTS}
+    # A replace ref makes git serve another object in place of the accepted
+    # commit. The accepted line is what is committed.
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
+    return env
+
+
+def _repository_marker(root: Path) -> bool:
+    """True when ``root`` or any of its ancestors carries a ``.git`` entry."""
+    try:
+        start = root.resolve()
+    except (OSError, RuntimeError):
+        start = root
+    return any(os.path.lexists(directory / ".git")
+               for directory in (start, *start.parents))
+
 
 def _authority_claims(root: Path, *, table_absent_ok: bool = False) -> list[dict]:
     """Live claims committed on the accepted line (origin/main, else main).
@@ -413,7 +443,7 @@ def _authority_claims(root: Path, *, table_absent_ok: bool = False) -> list[dict
     is shared by every worktree, so this is the cross-worktree view.
 
     Three outcomes are kept apart, because conflating them is how this helper
-    failed open twice:
+    failed open more than once:
       * ref absent            -> try the next ref; none resolve -> no view
       * table absent at ref   -> ``table_absent_ok`` decides: return no view,
                                  or raise (a repository that has an accepted
@@ -421,18 +451,39 @@ def _authority_claims(root: Path, *, table_absent_ok: bool = False) -> list[dict
       * ref or table UNREADABLE -> always raise; an accepted table that cannot
                                  be evaluated means disjointness is unprovable
 
-    Ref existence is tested with ``show-ref --verify`` rather than
-    ``rev-parse --verify``: the latter reports a corrupt tip commit or an
-    unreadable ref file with the same exit code as "no such ref", which would
-    silently skip a real accepted line.
+    "Absent" is a finding that needs evidence; it is never the default for a
+    read that went wrong. Each step answers one question positively before the
+    next one is asked, and any other answer raises:
+
+    1. repository. ``rev-parse --git-dir`` succeeds. Git gives the same "not a
+       git repository" answer for a repository whose ref store or worktree
+       link it cannot resolve, so a failed probe is believed only when no
+       repository marker (``.git``) is on the path.
+    2. refs. The whole reference store is LISTED by ``for-each-ref``, once. A
+       store that cannot be read at all makes that command fail. A store
+       that lists nothing while the repository holds a commit has lost its
+       references: on the reftable backend that is exactly how git answers a
+       damaged store, with no error and no ref. An authority ref is present
+       only under its exact name (the iterator skips a ref it cannot read as
+       silently as one that does not exist), and a ref that is not listed is
+       absent only if nothing exists at its own path (``rev-parse
+       --git-path``). Nothing is concluded from git's prose: it depends on
+       the locale.
+    3. commit. The listed object is a commit (``cat-file -t``).
+    4. table. The commit's tree can be LISTED (``ls-tree``). An empty listing
+       of a readable tree is the one case of "no table". An entry that is not
+       a regular file (a directory, a symlink, a submodule) raises.
+    5. content. The blob is read raw (``cat-file blob``), parsed by the strict
+       reader and checked by ``claims_table_defects``.
     """
-    from .state import ClaimLookupError, _parse_claims_strict_text
+    from .state import ClaimLookupError, _parse_claims_strict_text, claims_table_defects
 
     def _git(*args: str) -> subprocess.CompletedProcess:
         try:
             return subprocess.run(
                 ["git", *args], cwd=str(root), capture_output=True, text=True,
-                encoding="utf-8", errors="strict", timeout=15)
+                encoding="utf-8", errors="strict", timeout=15,
+                env=_authority_git_env())
         except UnicodeDecodeError as exc:
             raise ClaimConflict(f"authority claims on {args[-1]} are not valid UTF-8") from None
         except (OSError, subprocess.SubprocessError) as exc:
@@ -441,60 +492,114 @@ def _authority_claims(root: Path, *, table_absent_ok: bool = False) -> list[dict
     def _unreadable(ref: str, why: str) -> ClaimConflict:
         return ClaimConflict(f"CLAIM_TABLE_UNAVAILABLE on {ref}: {why}")
 
-    # Is this a Git repository at all? A plain directory (a foreign workspace,
-    # a test fixture) is not a repository with a broken ref store, and must not
-    # be reported as one. Inside a repository, failures are never "absent".
-    try:
-        inside = _git("rev-parse", "--git-dir").returncode == 0
-    except ClaimConflict:
-        raise
-    if not inside:
+    # Step 1. Is this a Git repository at all? A plain directory (a foreign
+    # workspace, a test fixture) is not a repository with a broken ref store,
+    # and must not be reported as one. It is told apart from a repository that
+    # cannot be resolved by the one thing that does not depend on git being
+    # able to run: whether a repository marker is on the path.
+    inside = _git("rev-parse", "--git-dir")
+    if inside.returncode != 0:
+        if _repository_marker(root):
+            raise ClaimConflict(
+                f"CLAIM_TABLE_UNAVAILABLE: the repository at {root} cannot be resolved")
         return []
 
+    # Step 2. The reference store, listed once and whole. A store that cannot
+    # be read at all makes this command fail.
+    listing = _git("for-each-ref", "--format=%(refname) %(objectname)")
+    if listing.returncode != 0:
+        raise ClaimConflict(
+            f"CLAIM_TABLE_UNAVAILABLE: cannot read the reference store of {root}")
+    tips: dict[str, str] = {}
+    for line in listing.stdout.splitlines():
+        name, _, oid = line.partition(" ")
+        tips[name] = oid
+    if not tips:
+        # Nothing is listed. A repository that holds no commit has nothing to
+        # list. One that holds a commit and lists no ref has lost its
+        # references, and on the reftable backend this is exactly how a
+        # damaged store answers: no error, no ref, no warning.
+        objects = _git("cat-file", "--batch-all-objects", "--batch-check=%(objecttype)")
+        if objects.returncode != 0 or "commit" in objects.stdout.split():
+            raise ClaimConflict(
+                f"CLAIM_TABLE_UNAVAILABLE: {root} holds history but lists no reference")
+
+    tabular = None  # resolved on first use: are the refs kept in reftable files?
     for ref in _AUTHORITY_REFS:
-        # Ref existence is asked with `for-each-ref`, not `show-ref`. For a ref
-        # that exists but cannot be read (an unreadable loose ref file) both
-        # exit non-zero, but only `for-each-ref` says so on stderr
-        # ("warning: ignoring broken ref ..."), which is the signal that tells
-        # "no such ref" apart from "a ref I cannot read". `show-ref --quiet`
-        # reports both as exit 1 and so silently skipped a real accepted line.
-        listing = _git("for-each-ref", "--format=%(objectname)", ref)
-        if listing.returncode != 0:
-            raise _unreadable(ref, "cannot read the reference store")
-        if "broken ref" in listing.stderr:
-            raise _unreadable(ref, "ref exists but cannot be read")
-        if not listing.stdout.strip():
+        if ref not in tips:
+            # Not listed. With loose and packed files the iterator skips a
+            # ref it cannot read (an unreadable file, a file of garbage, a
+            # symbol that points nowhere) as silently as one that does not
+            # exist, and it may print a warning about a DIFFERENT, longer
+            # name. So the ref's own path decides: something there that is
+            # not a directory (a directory is a namespace extending the name)
+            # is a ref that exists and cannot be read. On the reftable
+            # backend a ref has no file of its own; every table was read for
+            # the listing above, and there is nothing more to ask.
+            if tabular is None:
+                fmt = _git("rev-parse", "--show-ref-format")
+                tabular = fmt.returncode == 0 and fmt.stdout.strip() == "reftable"
+            if not tabular:
+                where = _git("rev-parse", "--git-path", ref)
+                if where.returncode != 0:
+                    raise _unreadable(ref, "cannot ask where the ref is stored")
+                path = Path(where.stdout.strip())
+                if not path.is_absolute():
+                    path = root / path
+                if os.path.lexists(path) and not os.path.isdir(path):
+                    raise _unreadable(ref, "ref exists but cannot be read")
             continue  # no such ref: legitimately absent, try the next one
-        # The ref exists. From here on nothing may be mistaken for "absent".
-        tip = _git("rev-parse", "--verify", f"{ref}^{{commit}}")
-        if tip.returncode != 0:
+
+        # Step 3. The ref exists. From here on nothing may be mistaken for
+        # "absent". `rev-parse --verify --quiet <ref>^{commit}` is not a type
+        # check: it answers for a blob too. The object itself is typed.
+        tip = tips[ref]
+        kind = _git("cat-file", "-t", tip)
+        if kind.returncode != 0 or kind.stdout.strip() != "commit":
             raise _unreadable(ref, "ref exists but its commit cannot be resolved")
-        proc = _git("show", f"{ref}:COLLAB.md")
-        if proc.returncode != 0:
-            # The read failed. Is the table ABSENT, or present but unreadable?
-            # Ask the tree, never from the blob: `rev-parse <ref>:<path>` answers
-            # from the committed tree, so it says "present" for a corrupt blob,
-            # an unreadable blob, and a blob a partial clone cannot fetch.
-            # (`cat-file -e` needs the blob, and reports all three of those as
-            # missing, which made an unreadable table look like none at all.)
-            #
-            # Exit codes of the tree probe are three-way, and only one is
-            # "absent":  0 = the tree has the path;  1 = the tree genuinely
-            # lacks it;  anything else (128) = the tree itself could not be
-            # read, which is an unevaluable authority and never an absence.
-            why = "cannot read the accepted claims table"
-            present = _git("rev-parse", "--verify", "--quiet", f"{ref}:COLLAB.md")
-            if present.returncode == 0:
-                raise _unreadable(ref, why)  # the tree has it; reading it failed
-            if present.returncode != 1:
-                raise _unreadable(ref, "cannot read the accepted commit's tree")
+
+        # Step 4. The table, by its place in the tree. A path is absent only
+        # when the tree can be LISTED and does not contain it; a tree that
+        # cannot be read makes this command fail. Reading the path directly
+        # (`rev-parse --verify --quiet <ref>:COLLAB.md`) was wrong twice: it
+        # needs the blob, and it exits 1 for a tree it cannot read as well.
+        tree = _git("ls-tree", "-z", "--full-tree", tip, "--", "COLLAB.md")
+        if tree.returncode != 0:
+            raise _unreadable(ref, "cannot read the accepted commit's tree")
+        entries = [entry for entry in tree.stdout.split("\0") if entry]
+        if not entries:
             if not table_absent_ok:
-                raise ClaimConflict(f"{AUTHORITY_TABLE_ABSENT} on {ref}: {why}")
+                raise ClaimConflict(
+                    f"{AUTHORITY_TABLE_ABSENT} on {ref}: "
+                    "the accepted commit carries no claims table")
             continue  # an accepted line with no table yet has nothing to overlap
+        # `<mode> <type> <object>`. `git show <ref>:COLLAB.md` exits 0 for a
+        # directory and for a symlink too, and prints something that is not a
+        # table: a listing of names, or the link's target. The type in this
+        # line follows from the mode (Git does not look at the object), so the
+        # mode is what is checked: a regular file is `100644` or `100755`.
+        meta, _, name = entries[0].partition("\t")
+        parts = meta.split(" ")
+        if (name != "COLLAB.md" or len(parts) != 3
+                or parts[0] not in ("100644", "100755")):
+            raise _unreadable(ref, "the accepted claims table is not a regular file")
+
+        # Step 5. The content, raw. `cat-file blob` returns exactly the
+        # stored bytes and does not substitute another object for a blob.
+        table = _git("cat-file", "blob", parts[2])
+        if table.returncode != 0:
+            raise _unreadable(ref, "cannot read the accepted claims table")
+        text = table.stdout.lstrip("\ufeff")
         try:
-            rows = _parse_claims_strict_text(proc.stdout.lstrip("\ufeff"))
+            rows = _parse_claims_strict_text(text)
         except ClaimLookupError as exc:
             raise _unreadable(ref, str(exc)) from None
+        # The strict reader finds the table by its header. Rows that are no
+        # longer under it (a conflict marker, an edited header cell) would be
+        # dropped without a word, and the result would read as "no claims".
+        defects = claims_table_defects(text)
+        if defects:
+            raise _unreadable(ref, defects[0])
         # Same release rule as the entry gate and the claim hook, so all three
         # readers agree on what is live: a `_`-prefixed placeholder or a row
         # carrying the exact dated DONE marker is retired and never blocks.

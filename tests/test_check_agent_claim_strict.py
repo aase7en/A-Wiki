@@ -17,6 +17,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 HOOK = REPO_ROOT / "scripts" / "hooks" / "check_agent_claim.py"
 
@@ -169,13 +171,14 @@ def test_hook_rejects_stale_checkout_view_of_a_published_claim(tmp_path):
     assert "DURABLE CLAIM COLLISION" in r.stderr and "other_agent" in r.stderr
 
 
-def _hook_in(repo: Path, tmp_path: Path) -> subprocess.CompletedProcess:
+def _hook_in(repo: Path, tmp_path: Path, extra_env: dict | None = None) -> subprocess.CompletedProcess:
     env = dict(os.environ)
     env.pop("HOOK_SKIP", None)
     env.pop("AWIKI_CLAIM_GATE", None)
     env.pop("AWIKI_DURABLE_CLAIMS_FILE", None)
     env["AWIKI_AGENT"] = "tester"
     env["AWIKI_CLAIMS_STORE"] = str(tmp_path / "claims.json")
+    env.update(extra_env or {})
     payload = {"tool_name": "Edit", "tool_input": {"file_path": "scripts/lib/foo.py"},
                "cwd": str(repo)}
     return subprocess.run(
@@ -240,3 +243,170 @@ def test_hook_fails_closed_on_an_accepted_table_that_exists_but_cannot_be_read(t
     r = _hook_in(repo, tmp_path)
     assert r.returncode == 2, r.stderr
     assert "UNREADABLE" in r.stderr
+
+
+# ------------------------------------------ unreadable is never absent (#102 A1)
+
+PUBLISHED = "| TASK-58 | other_agent | 2026-09-27 | scripts/lib/** | main |\n"
+
+
+def _repo_with_published_row(path: Path) -> str:
+    """One live foreign claim on the accepted line, and NOTHING readable in
+    the checkout: the working copy is put back to the empty table, so the
+    accepted line is the only place the row exists and the hook cannot stop
+    on a local COLLISION before it reaches it. Returns the published commit."""
+    path.mkdir()
+    _git(path, "init", "-b", "main")
+    (path / "COLLAB.md").write_text(HEAD + PUBLISHED, encoding="utf-8")
+    _git(path, "add", "COLLAB.md")
+    _git(path, "commit", "-qm", "publish")
+    (path / "COLLAB.md").write_text(HEAD, encoding="utf-8")
+    tip = subprocess.run(["git", "rev-parse", "refs/heads/main"], cwd=path,
+                         check=True, capture_output=True, text=True).stdout.strip()
+    return tip
+
+
+def _assert_hook_denies(tmp_path: Path, repo: Path) -> None:
+    r = _hook_in(repo, tmp_path)
+    assert r.returncode == 2, r.stderr
+    assert "UNREADABLE" in r.stderr, r.stderr
+    assert "COLLISION" not in r.stderr, r.stderr
+
+
+def test_hook_fails_closed_when_the_accepted_ref_cannot_be_read(tmp_path):
+    """The hook-side twin of S1h: a loose ref file that exists and cannot be
+    read. It is a published claim the checkout cannot see, not an empty
+    repository."""
+    repo = tmp_path / "main"
+    _repo_with_published_row(repo)
+    loose = repo / ".git" / "refs" / "heads" / "main"
+    loose.chmod(0o000)
+    try:
+        _assert_hook_denies(tmp_path, repo)
+    finally:
+        loose.chmod(0o644)
+
+
+def test_hook_fails_closed_when_the_accepted_tree_cannot_be_read(tmp_path):
+    """The hook-side twin of S1q: the accepted commit's root tree object is
+    gone. `rev-parse --verify --quiet <ref>:COLLAB.md` exits 1 for that, the
+    code this hook used to take for "no such path", so the edit was allowed."""
+    repo = tmp_path / "main"
+    tip = _repo_with_published_row(repo)
+    tree = subprocess.run(["git", "rev-parse", f"{tip}^{{tree}}"], cwd=repo,
+                          check=True, capture_output=True, text=True).stdout.strip()
+    (repo / ".git" / "objects" / tree[:2] / tree[2:]).unlink()
+
+    _assert_hook_denies(tmp_path, repo)
+
+
+def test_hook_fails_closed_when_the_accepted_ref_points_nowhere(tmp_path):
+    """The hook-side twin of S1l: a symbolic ref whose target does not exist.
+    The ref iterator lists nothing and prints nothing, so the ref used to
+    read as absent and the row published on it disappeared."""
+    repo = tmp_path / "main"
+    _repo_with_published_row(repo)
+    _git(repo, "symbolic-ref", "refs/heads/main", "refs/heads/nope")
+
+    _assert_hook_denies(tmp_path, repo)
+
+
+def test_hook_fails_closed_on_conflict_markers_in_the_accepted_table(tmp_path):
+    """The hook-side twin of S1t. A committed table that still carries merge
+    conflict markers has had every row after the marker dropped by the
+    reader, silently. It is not a table anyone can evaluate."""
+    repo = tmp_path / "main"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    (repo / "COLLAB.md").write_text(
+        HEAD + "<<<<<<< HEAD\n" + PUBLISHED + "=======\n>>>>>>> other\n", encoding="utf-8")
+    _git(repo, "add", "COLLAB.md")
+    _git(repo, "commit", "-qm", "committed with markers")
+
+    _assert_hook_denies(tmp_path, repo)
+
+
+def test_hook_stays_claim_free_when_main_is_only_a_namespace(tmp_path):
+    """The over-tight side of the same mechanism. A repository whose branches
+    are `main/fix-x` has no `main`; the name is a directory. Asking the ref
+    iterator for `refs/heads/main` lists the longer name, and treating that
+    as the ref denied every gated edit in such a repository."""
+    repo = tmp_path / "main"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main/fix-x")
+    (repo / "COLLAB.md").write_text(HEAD, encoding="utf-8")
+    _git(repo, "add", "COLLAB.md")
+    _git(repo, "commit", "-qm", "seed")
+
+    r = _hook_in(repo, tmp_path)
+    assert r.returncode == 0, r.stderr
+    assert "UNREADABLE" not in r.stderr and "COLLISION" not in r.stderr
+
+
+def test_hook_is_not_redirected_by_an_inherited_git_dir(tmp_path):
+    """Git resolves the repository from GIT_DIR before it looks at the
+    directory it was started in. With an inherited GIT_DIR naming an empty
+    repository, the reader was "inside a repository" that has no refs and
+    reported no claims for a checkout that has one published."""
+    repo = tmp_path / "main"
+    _repo_with_published_row(repo)
+    elsewhere = tmp_path / "elsewhere.git"
+    _git(tmp_path, "init", "--bare", str(elsewhere))
+
+    r = _hook_in(repo, tmp_path, {"GIT_DIR": str(elsewhere)})
+    assert r.returncode == 2, r.stderr
+    assert "DURABLE CLAIM COLLISION" in r.stderr and "other_agent" in r.stderr
+
+
+def test_hook_does_not_honour_a_replace_ref(tmp_path):
+    """The hook-side twin of S1p. A replace ref makes git serve another
+    commit in place of the accepted one; a replacement whose table has no row
+    left the hook with nothing to collide against."""
+    repo = tmp_path / "main"
+    tip = _repo_with_published_row(repo)
+    _git(repo, "checkout", "-q", "--orphan", "replacement")
+    _git(repo, "rm", "-q", "-rf", ".")
+    (repo / "COLLAB.md").write_text(HEAD, encoding="utf-8")
+    _git(repo, "add", "COLLAB.md")
+    _git(repo, "commit", "-qm", "a table without the row")
+    replacement = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo,
+                                 check=True, capture_output=True, text=True).stdout.strip()
+    _git(repo, "checkout", "-q", "main")
+    _git(repo, "update-ref", f"refs/replace/{tip}", replacement)
+    (repo / "COLLAB.md").write_text(HEAD, encoding="utf-8")
+
+    r = _hook_in(repo, tmp_path)
+    assert r.returncode == 2, r.stderr
+    assert "DURABLE CLAIM COLLISION" in r.stderr and "other_agent" in r.stderr
+
+
+def test_hook_fails_closed_when_the_reference_store_cannot_be_read(tmp_path):
+    """The hook-side twin of S1x: the packed refs exist and are garbage, so
+    git refuses to list the store at all. An error from that listing was once
+    close enough to "no such ref" to make every published claim disappear."""
+    repo = tmp_path / "main"
+    _repo_with_published_row(repo)
+    _git(repo, "pack-refs", "--all")
+    (repo / ".git" / "packed-refs").write_text(": not a ref\n", encoding="utf-8")
+
+    _assert_hook_denies(tmp_path, repo)
+
+
+def test_hook_fails_closed_on_a_damaged_reftable_store(tmp_path):
+    """The hook-side twin of S1y: on the reftable backend a damaged store
+    lists nothing and reports nothing, so the hook saw a repository that has
+    no accepted line, and allowed the edit."""
+    repo = tmp_path / "main"
+    made = subprocess.run(
+        ["git", "init", "-b", "main", "--ref-format=reftable", str(repo)],
+        capture_output=True, text=True)
+    if made.returncode != 0:
+        pytest.skip("this Git has no reftable backend")
+    (repo / "COLLAB.md").write_text(HEAD + PUBLISHED, encoding="utf-8")
+    _git(repo, "add", "COLLAB.md")
+    _git(repo, "commit", "-qm", "publish")
+    (repo / "COLLAB.md").write_text(HEAD, encoding="utf-8")
+    for stored in (repo / ".git" / "reftable").glob("*.ref"):
+        stored.write_bytes(b"")
+
+    _assert_hook_denies(tmp_path, repo)
