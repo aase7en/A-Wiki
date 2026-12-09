@@ -1301,11 +1301,20 @@ class TestSharedWorktreeScenarios:
         return add_claim(repo_root=repo_root, **kw)
 
     def test_s1_sibling_worktree_is_not_granted_an_overlapping_scope(self, tmp_path):
+        """The real #102 failure: a claim is PUBLISHED on the accepted line
+        (committed on main), and a sibling worktree still sits on an older
+        base whose COLLAB.md predates that row. Its own copy cannot see the
+        published claim, so without a cross-worktree view it grants an
+        overlapping scope. A published claim must block it."""
+        import subprocess
         from conductor.bridge import ClaimConflict
         root, other = self._shared_repo(tmp_path)
 
         assert self._claim(root, topic="T-A", agent="zcode", scope="scripts/**")["claimed"] is True
-        # `other` is a separate checkout: its table has not seen T-A.
+        # Publish: commit the row on main, as the reviewed claim PR would.
+        for args in (["add", "COLLAB.md"], ["commit", "-m", "publish T-A"]):
+            subprocess.run(["git", *args], cwd=root, check=True, capture_output=True)
+        # `other` still predates the publish: its table has not seen T-A.
         assert "T-A" not in (other / "COLLAB.md").read_text(encoding="utf-8")
 
         with pytest.raises(ClaimConflict):
@@ -1314,6 +1323,18 @@ class TestSharedWorktreeScenarios:
 
         # At most one effective grant: the sibling's table is untouched.
         assert "T-B" not in (other / "COLLAB.md").read_text(encoding="utf-8")
+
+    def test_s1b_unpublished_proposal_does_not_block_a_sibling(self, tmp_path):
+        """The converse, so the fence is not over-tight: a row that is only a
+        local proposal (written, never committed) is NOT a grant and must not
+        block a sibling worktree. WO Phase A0: "treat successful local row as
+        a proposal, not grant"."""
+        root, other = self._shared_repo(tmp_path)
+
+        assert self._claim(root, topic="T-A", agent="zcode", scope="scripts/**")["claimed"] is True
+        # NOT committed: still a proposal.
+        assert self._claim(other, topic="T-B", agent="zcode",
+                           scope="scripts/lib/x.py", branch="feature/other")["claimed"] is True
 
     def test_s2_crash_after_publish_converges_on_the_durable_row(self, tmp_path, monkeypatch):
         root, _other = self._shared_repo(tmp_path)

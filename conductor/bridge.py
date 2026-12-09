@@ -359,9 +359,17 @@ def _may_overlap(a: str, b: str) -> bool:
     return False
 
 
-def _require_scope_disjoint(claims: list[dict], topic: str, scope: str) -> None:
-    """Fail closed when scope may intersect any live claim (any owner, any task)."""
+def _require_scope_disjoint(root: Path, claims: list[dict], topic: str, scope: str) -> None:
+    """Fail closed when scope may intersect any live claim (any owner, any task).
+
+    Checks the current checkout AND the accepted line (see `_authority_claims`),
+    because sibling worktrees of one repository do not see each other's rows.
+    """
     from .state import _scope_items
+    seen = {c["chunk"].strip() for c in claims}
+    effective = list(claims) + [
+        c for c in _authority_claims(root) if c["chunk"].strip() not in seen]
+    claims = effective
     requested = []
     for item in _scope_items(scope):
         pat = _scope_pattern(item)
@@ -382,6 +390,48 @@ def _require_scope_disjoint(claims: list[dict], topic: str, scope: str) -> None:
             if any(_may_overlap(r, pat) for r in requested):
                 raise ClaimConflict(
                     f"scope overlaps live claim {c['chunk']!r} ({c['agent']}): {item!r}")
+
+
+# Refs that may hold the accepted claims table, most authoritative first. A
+# claim row is effective once it is committed on the accepted line; a row that
+# only exists in some other worktree's checkout is a proposal, not a grant.
+_AUTHORITY_REFS = ("refs/remotes/origin/main", "refs/heads/main")
+
+
+def _authority_claims(root: Path) -> list[dict]:
+    """Live claims committed on the accepted line (origin/main, else main).
+
+    The scope fence reads the COLLAB.md of the CURRENT checkout, so a row
+    published from a sibling worktree of the same repository is invisible to
+    it and an overlapping scope gets granted twice (#102). Committed history
+    is shared by every worktree, so this is the cross-worktree view.
+
+    Fail closed: an accepted table that cannot be read or parsed means
+    disjointness cannot be proven, so the caller must refuse.
+    """
+    from .state import ClaimLookupError, _parse_claims_strict_text
+    for ref in _AUTHORITY_REFS:
+        try:
+            proc = subprocess.run(
+                ["git", "show", f"{ref}:COLLAB.md"], cwd=str(root),
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=15)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise ClaimConflict(f"authority claims unavailable on {ref}: {exc}") from None
+        if proc.returncode != 0:
+            continue  # ref absent (fresh clone, no remote): try the next one
+        try:
+            rows = _parse_claims_strict_text(proc.stdout.lstrip("\ufeff"))
+        except ClaimLookupError as exc:
+            raise ClaimConflict(f"CLAIM_TABLE_UNAVAILABLE on {ref}: {exc}") from None
+        # Same release rule as the entry gate and the claim hook, so all three
+        # readers agree on what is live: a `_`-prefixed placeholder or a row
+        # carrying the exact dated DONE marker is retired and never blocks.
+        return [c for c in rows
+                if not c["chunk"].strip().startswith("_")
+                and not _DONE_MARKER.match(c["chunk"].strip())]
+    # No accepted line exists yet: there is nothing published to overlap with.
+    return []
 
 
 def _locate_claims_region(collab: Path):
@@ -491,7 +541,7 @@ def _add_claim_unlocked(repo_root: Path | None = None, topic: str = "",
                 f"'{topic}' branch mismatch: durable={c['branch']!r}, requested={branch!r}")
         _require_branch_ref(root, durable_branch)
         _require_checkout_branch(root, durable_branch)
-        _require_scope_disjoint(claims, topic, c["scope"])  # fail closed before mirror
+        _require_scope_disjoint(root, claims, topic, c["scope"])  # fail closed before mirror
         from .state import ClaimLookupError, claim_generation
         try:
             generation = claim_generation(root, topic)
@@ -512,7 +562,7 @@ def _add_claim_unlocked(repo_root: Path | None = None, topic: str = "",
         raise ClaimConflict("new durable claim requires an exact branch")
     _require_branch_ref(root, branch)
     _require_checkout_branch(root, branch)
-    _require_scope_disjoint(claims, topic, scope)  # fail closed before any write/mirror
+    _require_scope_disjoint(root, claims, topic, scope)  # fail closed before any write/mirror
     from .state import ClaimLookupError, require_complete_claim_history
     try:
         require_complete_claim_history(root)
