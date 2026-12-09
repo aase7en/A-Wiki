@@ -19,6 +19,24 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
 
+@pytest.fixture(autouse=True)
+def _isolated_claim_cache(tmp_path, monkeypatch):
+    """Keep EVERY test in this module out of the shared same-machine cache.
+
+    The writer's cache mirror honours an explicit `claims_store`, but falls
+    back to `.tmp/agent-claims.json` of the canonical checkout whenever no
+    store is passed. Many success calls here pass none, so without this fixture
+    the fixture rows leak into the operator's real cache and block other
+    agents' hooks (observed: `Durable claim mirror: T-A`, scope scripts/**).
+    Module scope on purpose: it covers the candidate's classes too.
+    """
+    sys.path.insert(0, str(REPO_ROOT / "scripts" / "lib"))
+    import agent_claims
+    monkeypatch.setattr(agent_claims, "_STORE", tmp_path / "agent-claims.json")
+    monkeypatch.setenv("AWIKI_CLAIMS_STORE", str(tmp_path / "agent-claims.json"))
+    yield
+
+
 # ── config layering ────────────────────────────────────────────────────
 class TestLayeredConfig:
     def test_defaults_load_without_any_project_file(self, tmp_path, monkeypatch):
@@ -1277,22 +1295,6 @@ class TestSharedWorktreeScenarios:
         a retry converges idempotently on the same generation and one row.
     """
     HEAD = "| Chunk/WO | Agent | Claimed | Scope | Branch / PR |\n|---|---|---|---|---|\n"
-
-    @pytest.fixture(autouse=True)
-    def _isolated_claim_cache(self, tmp_path, monkeypatch):
-        """Keep this class's claims out of the shared same-machine cache.
-
-        The writer's cache mirror honours an explicit `claims_store`, but falls
-        back to `.tmp/agent-claims.json` of the canonical checkout whenever no
-        store is passed. This class's success calls pass none, so without this
-        fixture the rows leak into the operator's real cache and block other
-        agents' hooks (observed: `Durable claim mirror: T-A`, scope scripts/**).
-        """
-        sys.path.insert(0, str(REPO_ROOT / "scripts" / "lib"))
-        import agent_claims
-        monkeypatch.setattr(agent_claims, "_STORE", tmp_path / "agent-claims.json")
-        yield
-        monkeypatch.undo()
 
     def _shared_repo(self, tmp_path):
         """One repository, a committed claims table, and a second linked worktree."""
