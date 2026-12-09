@@ -1263,3 +1263,76 @@ class TestClaimScopeFence:
             bridge.add_claim(repo_root=tmp_path, topic="NEW", agent="zcode",
                              scope="src/x.py", branch="main", claims_store=store)
         assert p.read_bytes() == before and not store.exists()
+
+
+class TestSharedWorktreeScenarios:
+    """#102 A1 scenarios the V3.3 candidate does not exercise, driven through
+    REAL linked Git worktrees of one repository (not isolated repositories).
+
+    S1  overlapping scope across two worktrees: at most one effective grant.
+        The writer lock (Git common dir) serialises writers in TIME, but each
+        reads the COLLAB.md of its own checkout, so a row published from a
+        sibling worktree is invisible to the scope fence.
+    S2  crash after publish, before the cache mirror: reported, not raised;
+        a retry converges idempotently on the same generation and one row.
+    """
+    HEAD = "| Chunk/WO | Agent | Claimed | Scope | Branch / PR |\n|---|---|---|---|---|\n"
+
+    def _shared_repo(self, tmp_path):
+        """One repository, a committed claims table, and a second linked worktree."""
+        import subprocess
+        root = tmp_path / "main"
+        root.mkdir()
+        for args in (["init", "-b", "main"], ["config", "user.email", "noreply"],
+                     ["config", "user.name", "T"]):
+            subprocess.run(["git", *args], cwd=root, check=True, capture_output=True)
+        (root / "COLLAB.md").write_text(self.HEAD, encoding="utf-8")
+        for args in (["add", "COLLAB.md"], ["commit", "-m", "seed"]):
+            subprocess.run(["git", *args], cwd=root, check=True, capture_output=True)
+        other = tmp_path / "other"
+        subprocess.run(["git", "worktree", "add", "-b", "feature/other", str(other)],
+                       cwd=root, check=True, capture_output=True)
+        return root, other
+
+    def _claim(self, repo_root, **kw):
+        from conductor.bridge import add_claim
+        kw.setdefault("claims_store", repo_root / "mirror.json")
+        kw.setdefault("branch", "main")
+        return add_claim(repo_root=repo_root, **kw)
+
+    def test_s1_sibling_worktree_is_not_granted_an_overlapping_scope(self, tmp_path):
+        from conductor.bridge import ClaimConflict
+        root, other = self._shared_repo(tmp_path)
+
+        assert self._claim(root, topic="T-A", agent="zcode", scope="scripts/**")["claimed"] is True
+        # `other` is a separate checkout: its table has not seen T-A.
+        assert "T-A" not in (other / "COLLAB.md").read_text(encoding="utf-8")
+
+        with pytest.raises(ClaimConflict):
+            self._claim(other, topic="T-B", agent="zcode",
+                        scope="scripts/lib/x.py", branch="feature/other")
+
+        # At most one effective grant: the sibling's table is untouched.
+        assert "T-B" not in (other / "COLLAB.md").read_text(encoding="utf-8")
+
+    def test_s2_crash_after_publish_converges_on_the_durable_row(self, tmp_path, monkeypatch):
+        root, _other = self._shared_repo(tmp_path)
+        store = root / "mirror.json"
+
+        def crash(**_kwargs):
+            raise OSError("crash before mirror")
+        # The REAL `_mirror_local_claim` and its own try/except stay in place.
+        monkeypatch.setattr("agent_claims.acquire_or_refresh", crash)
+
+        published = self._claim(root, topic="T-R", agent="zcode", scope="src/**")
+        assert published["claimed"] is True
+        assert published["cache_state"] == "PARTIAL_UNRECONCILED"
+        assert (root / "COLLAB.md").read_text(encoding="utf-8").count("| T-R |") == 1
+
+        monkeypatch.undo()  # the mirror works again
+        again = self._claim(root, topic="T-R", agent="zcode", scope="src/**")
+        assert again["already"] is True
+        assert again["generation"] == published["generation"]
+        assert (root / "COLLAB.md").read_text(encoding="utf-8").count("| T-R |") == 1
+        cached = json.loads(store.read_text(encoding="utf-8"))["claims"]
+        assert [c["task_id"] for c in cached] == ["T-R"]
