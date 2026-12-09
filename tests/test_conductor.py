@@ -1776,20 +1776,30 @@ class TestSharedWorktreeScenarios:
     def test_s1u_claim_rows_outside_a_recognised_table_are_not_dropped(
             self, tmp_path):
         """Fail closed on content. The claims table is found by the exact
-        spelling of its header. One edited header cell and the reader sees
-        no table, returns no rows, and says nothing: every published claim
-        stops existing. A row shaped like a claim that the reader did not
-        count makes the table unevaluable."""
+        spelling of its header and ends at the first line that is not a
+        table row. One edited header cell, or one stray line inside the
+        table, and the reader returns the rows it still recognises and says
+        nothing about the rest: a published claim stops existing. A row
+        shaped like a claim that the reader did not count makes the table
+        unevaluable. The stray line sits AFTER retired rows on purpose: a
+        check that only compares counts is fooled when the rows still
+        counted outnumber the ones that were dropped."""
         from conductor.bridge import ClaimConflict, _authority_claims
-        table = ("| Chunk / WO | Agent | Claimed | Scope | Branch / PR |\n"
-                 "|---|---|---|---|---|\n"
-                 "| T-A | zcode | 2026-12-02 | scripts/** | main |\n")
-        lone = self._repo_with_committed_table(tmp_path / "lone", table)
+        header = "| Chunk/WO | Agent | Claimed | Scope | Branch / PR |\n|---|---|---|---|---|\n"
+        retired = "| \u2705 DONE 2026-01-01: T-OLD | zcode | 2026-01-01 | docs/** | main |\n"
+        row = "| T-A | zcode | 2026-12-02 | scripts/** | main |\n"
+        damaged = {
+            "edited_header": "| Chunk / WO | Agent | Claimed | Scope | Branch / PR |\n"
+                             "|---|---|---|---|---|\n" + row,
+            "stray_line_inside": header + retired * 6 + "=======\n" + row,
+        }
+        for name, table in damaged.items():
+            lone = self._repo_with_committed_table(tmp_path / name, table)
 
-        with pytest.raises(ClaimConflict, match="outside a recognised claims table"):
-            _authority_claims(lone)                          # writer
-        with pytest.raises(ClaimConflict, match="outside a recognised claims table"):
-            _authority_claims(lone, table_absent_ok=True)    # hook
+            with pytest.raises(ClaimConflict, match="outside a recognised claims table"):
+                _authority_claims(lone)                      # writer
+            with pytest.raises(ClaimConflict, match="outside a recognised claims table"):
+                _authority_claims(lone, table_absent_ok=True)  # hook
 
     def test_s1v_a_repository_that_cannot_be_resolved_is_not_a_plain_directory(
             self, tmp_path):

@@ -69,9 +69,16 @@ def parse_claims_strict(collab: Path) -> list[dict]:
     return _parse_claims_strict_text(text)
 
 
-def _parse_claims_strict_text(text: str) -> list[dict]:
-    """Parse the exact already-decoded snapshot; no filesystem access."""
-    claims: list[dict] = []
+def _table_rows(text: str):
+    """Yield ``(number, cells, width)`` for every table row in ``text``.
+
+    ``width`` is the width of the claims table the row is taken to belong
+    to, and 0 when the row is not under a recognised claims header: a row
+    counts as a claim only under a claims header, with the header's width,
+    and before the first line that is not a table row. The readers of this
+    module share this one walk, so none of them can disagree with another
+    about where the table ends.
+    """
     width = 0
     lines = text.splitlines()
     for number, line in enumerate(lines, 1):
@@ -98,11 +105,18 @@ def _parse_claims_strict_text(text: str) -> list[dict]:
                         re.fullmatch(r":?-+:?", cell) for cell in separator_cells):
                     width = 0
                     continue
+        yield number, cells, width
+
+
+def _parse_claims_strict_text(text: str) -> list[dict]:
+    """Parse the exact already-decoded snapshot; no filesystem access."""
+    claims: list[dict] = []
+    for _number, cells, width in _table_rows(text):
         if not width:
             continue
         if len(cells) != width:
             raise ClaimLookupError(
-                f"CLAIM_TABLE_MALFORMED: line {number}, expected {width} cells, got {len(cells)}")
+                f"CLAIM_TABLE_MALFORMED: line {_number}, expected {width} cells, got {len(cells)}")
         if all(re.fullmatch(r":?-+:?", cell) for cell in cells):
             continue
         if cells[0].startswith("_"):
@@ -117,14 +131,10 @@ def _parse_claims_strict_text(text: str) -> list[dict]:
 _CLAIM_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
-def _claim_shaped(line: str) -> bool:
-    """A table row with the shape of a claim row, whichever table it sits in:
-    five cells, a task id (one word) in the first, an owner, a date or
-    nothing in the third, and a scope."""
-    if not line.startswith("|"):
-        return False
-    body = line[1:-1] if line.endswith("|") else line[1:]
-    cells = [cell.strip() for cell in body.split("|")]
+def _claim_shaped(cells: list[str]) -> bool:
+    """Whether table cells have the shape of a claim row, whichever table
+    they sit in: five cells, a task id (one word) in the first, an owner, a
+    date or nothing in the third, and a scope."""
     if len(cells) != 5 or not cells[1] or not cells[3] or cells[0].startswith("_"):
         return False
     if any(character.isspace() for character in cells[0]):
@@ -138,10 +148,11 @@ def claims_table_defects(text: str) -> list[str]:
     The strict reader finds the claims table by the exact spelling of its
     header and ends it at the first line that is not a table row. That is
     right for a healthy document and silent for a damaged one: a merge
-    conflict marker, or one edited header cell, leaves every published claim
-    outside the recognised table, and the reader returns an empty list that
-    looks exactly like "nothing has been claimed". This check tells the two
-    apart. It only reports; the caller decides what to do with a report.
+    conflict marker, one edited header cell or one stray line inside the
+    table leaves every claim after it outside the recognised table, and the
+    reader returns the rows it still sees without a word about the rest.
+    This check tells the two apart. It only reports; the caller decides what
+    to do with a report.
     """
     defects: list[str] = []
     for number, line in enumerate(text.splitlines(), 1):
@@ -149,13 +160,14 @@ def claims_table_defects(text: str) -> list[str]:
         if stripped.startswith("<<<<<<< ") or stripped.startswith(">>>>>>> "):
             defects.append(
                 f"the accepted claims table carries a merge-conflict marker at line {number}")
-    lines = text.splitlines()
-    shaped = sum(1 for line in lines if _claim_shaped(line.strip()))
-    counted = len(_parse_claims_strict_text(text))
-    if shaped > counted:
+    # Row by row, not by comparing totals: rows that are still counted can
+    # outnumber the ones that were dropped.
+    outside = [number for number, cells, width in _table_rows(text)
+               if not width and _claim_shaped(cells)]
+    if outside:
         defects.append(
-            f"{shaped - counted} claim-shaped row(s) in the accepted claims table "
-            "lie outside a recognised claims table")
+            f"{len(outside)} claim-shaped row(s) in the accepted claims table lie "
+            f"outside a recognised claims table (first at line {outside[0]})")
     return defects
 
 

@@ -501,19 +501,26 @@ def test_hook_fails_closed_when_the_accepted_table_is_a_symlink(tmp_path):
 
 
 def test_hook_fails_closed_on_claim_rows_outside_the_recognised_table(tmp_path):
-    """The hook-side twin of S1u: one edited header cell, and the published
-    row sits outside the table the strict reader recognises. It was dropped
-    without a word, and the hook called the workspace claim-free."""
-    repo = tmp_path / "main"
-    repo.mkdir()
-    _git(repo, "init", "-b", "main")
-    (repo / "COLLAB.md").write_text(
-        "| Chunk / WO | Agent | Claimed | Scope | Branch / PR |\n"
-        "|---|---|---|---|---|\n" + PUBLISHED, encoding="utf-8")
-    _git(repo, "add", "COLLAB.md")
-    _git(repo, "commit", "-qm", "header edited")
+    """The hook-side twin of S1u: one edited header cell, or one stray line
+    inside the table after retired rows, and the published row sits outside
+    the table the strict reader recognises. It was dropped without a word,
+    and the hook called the workspace claim-free."""
+    header = "| Chunk/WO | Agent | Claimed | Scope | Branch / PR |\n|---|---|---|---|---|\n"
+    retired = "| \u2705 DONE 2026-01-01: TASK-OLD | other_agent | 2026-01-01 | docs/** | main |\n"
+    damaged = {
+        "edited_header": "| Chunk / WO | Agent | Claimed | Scope | Branch / PR |\n"
+                         "|---|---|---|---|---|\n" + PUBLISHED,
+        "stray_line_inside": header + retired * 6 + "=======\n" + PUBLISHED,
+    }
+    for name, table in damaged.items():
+        repo = tmp_path / name
+        repo.mkdir()
+        _git(repo, "init", "-b", "main")
+        (repo / "COLLAB.md").write_text(table, encoding="utf-8")
+        _git(repo, "add", "COLLAB.md")
+        _git(repo, "commit", "-qm", "damaged table")
 
-    _assert_hook_denies(tmp_path, repo)
+        _assert_hook_denies(tmp_path, repo)
 
 
 def test_hook_fails_closed_when_the_workspace_repository_cannot_be_resolved(tmp_path):
