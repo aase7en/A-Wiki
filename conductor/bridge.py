@@ -366,10 +366,12 @@ def _require_scope_disjoint(root: Path, claims: list[dict], topic: str, scope: s
     because sibling worktrees of one repository do not see each other's rows.
     """
     from .state import _scope_items
-    seen = {c["chunk"].strip() for c in claims}
-    effective = list(claims) + [
-        c for c in _authority_claims(root) if c["chunk"].strip() not in seen]
-    claims = effective
+    # Every row is checked, from the checkout AND from the accepted line. Rows
+    # are NOT deduplicated by task id: a same-id row with a narrower scope in a
+    # stale checkout must never hide the accepted line's wider, published scope.
+    # Checking a row that is present in both twice is harmless; skipping one is
+    # how an overlap gets granted.
+    claims = list(claims) + _authority_claims(root)
     requested = []
     for item in _scope_items(scope):
         pat = _scope_pattern(item)
@@ -406,20 +408,32 @@ def _authority_claims(root: Path) -> list[dict]:
     it and an overlapping scope gets granted twice (#102). Committed history
     is shared by every worktree, so this is the cross-worktree view.
 
-    Fail closed: an accepted table that cannot be read or parsed means
-    disjointness cannot be proven, so the caller must refuse.
+    Fail closed. Only a ref that does not resolve may advance to the next one
+    (a fresh clone has no remote). Once a ref resolves, ANY failure to read or
+    parse its table raises: an accepted table that cannot be evaluated means
+    disjointness cannot be proven. Treating a read failure as "absent" would
+    hand back an empty view and grant the overlap the fence exists to stop.
     """
     from .state import ClaimLookupError, _parse_claims_strict_text
-    for ref in _AUTHORITY_REFS:
+
+    def _git(*args: str) -> subprocess.CompletedProcess:
         try:
-            proc = subprocess.run(
-                ["git", "show", f"{ref}:COLLAB.md"], cwd=str(root),
-                capture_output=True, text=True, encoding="utf-8", errors="replace",
-                timeout=15)
+            return subprocess.run(
+                ["git", *args], cwd=str(root), capture_output=True, text=True,
+                encoding="utf-8", errors="strict", timeout=15)
+        except UnicodeDecodeError as exc:
+            raise ClaimConflict(f"authority claims on {args[-1]} are not valid UTF-8") from None
         except (OSError, subprocess.SubprocessError) as exc:
-            raise ClaimConflict(f"authority claims unavailable on {ref}: {exc}") from None
+            raise ClaimConflict(f"authority claims unavailable: {exc}") from None
+
+    for ref in _AUTHORITY_REFS:
+        if _git("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}").returncode != 0:
+            continue  # ref does not resolve: legitimately absent, try the next one
+        proc = _git("show", f"{ref}:COLLAB.md")
         if proc.returncode != 0:
-            continue  # ref absent (fresh clone, no remote): try the next one
+            # The ref resolves but its table cannot be read. Never "absent".
+            raise ClaimConflict(
+                f"CLAIM_TABLE_UNAVAILABLE on {ref}: cannot read the accepted claims table")
         try:
             rows = _parse_claims_strict_text(proc.stdout.lstrip("\ufeff"))
         except ClaimLookupError as exc:
@@ -430,7 +444,8 @@ def _authority_claims(root: Path) -> list[dict]:
         return [c for c in rows
                 if not c["chunk"].strip().startswith("_")
                 and not _DONE_MARKER.match(c["chunk"].strip())]
-    # No accepted line exists yet: there is nothing published to overlap with.
+    # No accepted line resolves at all: a repository with no main and no
+    # remote has nothing published to overlap with.
     return []
 
 

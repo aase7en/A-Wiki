@@ -30,6 +30,8 @@ def _run(tmp_path: Path, collab: str, file_path: str = "scripts/lib/foo.py") -> 
     env.pop("HOOK_SKIP", None)
     env.pop("AWIKI_CLAIM_GATE", None)
     env["AWIKI_AGENT"] = "tester"
+    # The hook reads this checkout's table from AWIKI_DURABLE_CLAIMS_FILE (its
+    # existing test seam) and ALSO the accepted line, which it derives itself.
     env["AWIKI_DURABLE_CLAIMS_FILE"] = str(durable)
     env["AWIKI_CLAIMS_STORE"] = str(tmp_path / "claims.json")
     payload = {"tool_name": "Edit", "tool_input": {"file_path": file_path}, "cwd": str(tmp_path)}
@@ -121,3 +123,47 @@ def test_own_exact_done_row_does_not_satisfy_shared_surface_warning(tmp_path):
     r = _run(tmp_path, HEAD + "| \u2705 DONE 2026-11-01: TASK-58 | tester | 2026-09-27 | scripts/lib/** | main |\n")
     assert r.returncode == 0, r.stderr
     assert "claim" in r.stderr.lower()
+
+
+# ------------------------------------------------- cross-worktree view (#102 A1)
+
+def _git(cwd: Path, *args: str) -> None:
+    subprocess.run(["git", "-c", "user.email=noreply", "-c", "user.name=T", *args],
+                   cwd=cwd, check=True, capture_output=True)
+
+
+def test_hook_rejects_stale_checkout_view_of_a_published_claim(tmp_path):
+    """The hook-side twin of the writer's S1. A claim is published on the
+    accepted line (committed on main). A sibling worktree still sits on an
+    older base, so its own COLLAB.md does not contain that row. Reading only
+    its own table, the hook would see no owner and let the edit through: the
+    same #102 failure class. It must consult the accepted line too."""
+    root, other = tmp_path / "main", tmp_path / "other"
+    root.mkdir()
+    _git(root, "init", "-b", "main")
+    (root / "COLLAB.md").write_text(HEAD, encoding="utf-8")
+    _git(root, "add", "COLLAB.md")
+    _git(root, "commit", "-m", "seed")
+    _git(root, "worktree", "add", "-b", "feature/other", str(other))
+
+    published = ("| TASK-58 | other_agent | 2026-09-27 | scripts/lib/** | main |\n")
+    (root / "COLLAB.md").write_text(HEAD + published, encoding="utf-8")
+    _git(root, "add", "COLLAB.md")
+    _git(root, "commit", "-m", "publish TASK-58")
+    assert "TASK-58" not in (other / "COLLAB.md").read_text(encoding="utf-8")
+
+    env = dict(os.environ)
+    env.pop("HOOK_SKIP", None)
+    env.pop("AWIKI_CLAIM_GATE", None)
+    env.pop("AWIKI_DURABLE_CLAIMS_FILE", None)
+    env["AWIKI_AGENT"] = "tester"
+    env["AWIKI_CLAIMS_STORE"] = str(tmp_path / "claims.json")
+    payload = {"tool_name": "Edit", "tool_input": {"file_path": "scripts/lib/foo.py"},
+               "cwd": str(other)}
+    r = subprocess.run(
+        [sys.executable, str(HOOK)], input=json.dumps(payload),
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        env=env, cwd=str(other), timeout=30)
+
+    assert r.returncode == 2, r.stderr
+    assert "DURABLE CLAIM COLLISION" in r.stderr and "other_agent" in r.stderr

@@ -124,26 +124,48 @@ def _workspace_root(data: dict) -> Path:
 def _durable_claims(workspace_root: Path | str | None = None) -> list[dict]:
     """Read durable claims from the payload repo, never from an unrelated brain.
 
+    Two sources, both checked, so the hook has the same cross-worktree view as
+    the writer (conductor.bridge._require_scope_disjoint):
+      1. this checkout's COLLAB.md, and
+      2. the accepted line (origin/main, else main), which every worktree of
+         the repository shares.
+    Without the second source a sibling worktree whose table predates a
+    published claim would see no owner and let the edit through (#102).
+
     A missing COLLAB.md is intentional isolation (foreign workspace) and stays
-    claim-free. An EXISTING COLLAB.md that cannot be read or parsed is a
+    claim-free. A table that EXISTS but cannot be read or parsed is a
     fail-closed condition: the durable authority is unevaluable, so ownership
-    cannot be proven either way and edits must be denied, not allowed."""
+    cannot be proven either way and edits must be denied, not allowed.
+
+    AWIKI_DURABLE_CLAIMS_FILE still selects the first source (test seam). It is
+    an environment surface on a safety check and should be retired together
+    with the tests that depend on it; that is outside this claim's scope.
+    """
     override = os.environ.get("AWIKI_DURABLE_CLAIMS_FILE", "").strip()
     root = Path(workspace_root) if workspace_root is not None else REPO_ROOT
+    local: list[dict] = []
     path = Path(override) if override else root / "COLLAB.md"
-    if not path.is_file():
-        return []
+    if path.is_file():
+        try:
+            sys.path.insert(0, str(REPO_ROOT))
+            # Same strict reader as the durable writer: a wrong-width row is
+            # unevaluable authority, never an invisible claim. A lenient read
+            # once shifted a 3-cell foreign row so its scope became the
+            # `claimed` column and the edit passed (fail-open).
+            from conductor.state import parse_claims_strict
+            local = _live_only(parse_claims_strict(path))
+        except Exception as exc:
+            raise DurableClaimsUnavailable(
+                f"existing durable claims file is unreadable/unparseable: {path}") from exc
     try:
         sys.path.insert(0, str(REPO_ROOT))
-        # Same strict reader as the durable writer (conductor.bridge): a wrong-width
-        # row is unevaluable authority, never an invisible claim. A lenient read
-        # once shifted a 3-cell foreign row so its scope became the `claimed`
-        # column and the edit passed (fail-open).
-        from conductor.state import parse_claims_strict
-        return _live_only(parse_claims_strict(path))
+        from conductor.bridge import _authority_claims
+        accepted = _authority_claims(root)
     except Exception as exc:
+        # The accepted table exists but cannot be evaluated: fail closed.
         raise DurableClaimsUnavailable(
-            f"existing durable claims file is unreadable/unparseable: {path}") from exc
+            f"accepted claims table is unreadable/unparseable: {exc}") from exc
+    return local + accepted
 
 
 def _live_only(claims: list[dict]) -> list[dict]:

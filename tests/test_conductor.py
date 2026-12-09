@@ -1349,7 +1349,52 @@ class TestSharedWorktreeScenarios:
         assert self._claim(root, topic="T-A", agent="zcode", scope="scripts/**")["claimed"] is True
         # NOT committed: still a proposal.
         assert self._claim(other, topic="T-B", agent="zcode",
-                           scope="scripts/lib/x.py", branch="feature/other")["claimed"] is True
+                            scope="scripts/lib/x.py", branch="feature/other")["claimed"] is True
+
+    def _publish_on_main(self, root):
+        """Write T-A (scripts/**) and commit it on main, as the claim PR would."""
+        import subprocess
+        assert self._claim(root, topic="T-A", agent="zcode", scope="scripts/**")["claimed"] is True
+        for args in (["add", "COLLAB.md"], ["commit", "-m", "publish T-A"]):
+            subprocess.run(["git", *args], cwd=root, check=True, capture_output=True)
+
+    def test_s1c_same_id_row_in_stale_checkout_cannot_hide_the_published_scope(
+            self, tmp_path):
+        """A sibling checkout may carry the same task id with a NARROWER scope
+        (it predates a widening, or was edited). Dropping the accepted line's
+        row because the id is already present would hide the real, published
+        scope and grant the overlap. Every row is checked; none is deduped."""
+        from conductor.bridge import ClaimConflict
+        root, other = self._shared_repo(tmp_path)
+        self._publish_on_main(root)
+        (other / "COLLAB.md").write_text(
+            self.HEAD + "| T-A | zcode | 2026-12-02 | docs/only.md | main |\n", encoding="utf-8")
+
+        with pytest.raises(ClaimConflict, match="scripts/\\*\\*"):
+            self._claim(other, topic="T-B", agent="zcode",
+                        scope="scripts/x.py", branch="feature/other")
+        assert "T-B" not in (other / "COLLAB.md").read_text(encoding="utf-8")
+
+    def test_s1d_unreadable_accepted_table_refuses_instead_of_granting(self, tmp_path):
+        """Fail closed. The accepted ref resolves but its table cannot be read
+        (here: deleted at the tip). An empty authority view would let any
+        scope through, so this must raise rather than report nothing to
+        overlap with. A ref that does not resolve at all is a different case
+        and is covered by the fixtures of this class, which have no remote."""
+        import subprocess
+        from conductor.bridge import ClaimConflict, _authority_claims
+        root, other = self._shared_repo(tmp_path)
+        self._publish_on_main(root)
+        subprocess.run(["git", "rm", "-q", "COLLAB.md"], cwd=root, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-q", "-m", "drop table"], cwd=root,
+                       check=True, capture_output=True)
+
+        with pytest.raises(ClaimConflict, match="CLAIM_TABLE_UNAVAILABLE"):
+            _authority_claims(other)
+        with pytest.raises(ClaimConflict, match="CLAIM_TABLE_UNAVAILABLE"):
+            self._claim(other, topic="T-B", agent="zcode",
+                        scope="scripts/x.py", branch="feature/other")
+        assert "T-B" not in (other / "COLLAB.md").read_text(encoding="utf-8")
 
     def test_s2_crash_after_publish_converges_on_the_durable_row(self, tmp_path, monkeypatch):
         root, _other = self._shared_repo(tmp_path)
