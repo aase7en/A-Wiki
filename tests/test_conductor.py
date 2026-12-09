@@ -1059,3 +1059,207 @@ class TestRecallBM25:
         assert "esp32 lora" in hits[0]["summary"], (
             "top hit must be the entry matching MOST query terms — a "
             "single-token distractor must lose to the multi-term match")
+
+
+class TestClaimScopeFence:
+    """RED: cross-task scope fence + strict placement for the local COLLAB writer."""
+    HEAD = "| Chunk/WO | Agent | Claimed | Scope | Branch / PR |\n|---|---|---|---|---|\n"
+
+    def _repo(self, root, monkeypatch, body, nl="\n", bom=False):
+        import subprocess
+        root.mkdir(exist_ok=True)
+        monkeypatch.chdir(root)
+        for args in (["init", "-b", "main"], ["config", "user.email", "noreply"],
+                     ["config", "user.name", "T"]):
+            subprocess.run(["git", *args], cwd=root, check=True, capture_output=True)
+        p = root / "COLLAB.md"
+        p.write_bytes((b"\xef\xbb\xbf" if bom else b"")
+                      + (self.HEAD + body).replace("\n", nl).encode("utf-8"))
+        for args in (["add", "COLLAB.md"], ["commit", "-m", "seed"]):
+            subprocess.run(["git", *args], cwd=root, check=True, capture_output=True)
+        return p
+
+    def _refused(self, root, p, **kw):
+        from conductor.bridge import ClaimConflict, add_claim
+        before, store = p.read_bytes(), root / "mirror.json"
+        with pytest.raises(ClaimConflict):
+            add_claim(repo_root=root, agent="zcode", branch="main", claims_store=store, **kw)
+        assert p.read_bytes() == before and not store.exists()
+
+    def test_exact_and_glob_overlap_including_future_file(self, tmp_path, monkeypatch):
+        from conductor.bridge import add_claim
+        p = self._repo(tmp_path, monkeypatch, "| t1 | zcode | 2026-12-02 | scripts/*.py | main |\n")
+        self._refused(tmp_path, p, topic="t2", scope="scripts/new.py")
+        self._refused(tmp_path, p, topic="t2", scope="SCRIPTS\\x.py")
+        self._refused(tmp_path, p, topic="t2", scope="docs/a.md; scripts/lib/**")
+        assert add_claim(repo_root=tmp_path, topic="t2", agent="zcode",
+                         scope="docs/a.md", branch="main")["claimed"] is True
+
+    def test_trailing_double_star_covers_directory_itself(self, tmp_path, monkeypatch):
+        from conductor.bridge import add_claim
+        p = self._repo(tmp_path, monkeypatch, "| t1 | zcode | 2026-12-02 | docs/** | main |\n")
+        self._refused(tmp_path, p, topic="t2", scope="docs")
+        self._refused(tmp_path, p, topic="t2", scope="docs/a/b.md")
+        assert add_claim(repo_root=tmp_path, topic="t2", agent="zcode",
+                         scope="docs_extra/x.md", branch="main")["claimed"] is True
+
+    def test_same_owner_distinct_task_is_still_a_conflict(self, tmp_path, monkeypatch):
+        from conductor.bridge import add_claim
+        p = self._repo(tmp_path, monkeypatch,
+                       "| t1 | zcode | 2026-12-02 | scripts/lib/** | main |\n"
+                       "| t9 | zcode | 2026-12-02 | scripts/lib/z.py | main |\n")
+        self._refused(tmp_path, p, topic="t2", scope="scripts/lib/a.py")
+        self._refused(tmp_path, p, topic="t1")  # idempotent reclaim: no mirror while t9 overlaps
+        assert add_claim(repo_root=tmp_path, topic="t2", agent="zcode",
+                         scope="src/**", branch="main")["claimed"] is True
+
+    def test_disjoint_row_appends_inside_region_before_lanes(self, tmp_path, monkeypatch):
+        from conductor.bridge import add_claim
+        p = self._repo(tmp_path, monkeypatch,
+                       "| t1 | zcode | 2026-12-02 | a/** | main |\n"
+                       "| Lane | Owner | Scope |\n|---|---|---|\n| L1 | x | y |\n")
+        assert add_claim(repo_root=tmp_path, topic="t2", agent="zcode",
+                         scope="b/**", branch="main")["claimed"] is True
+        text = p.read_text(encoding="utf-8")
+        assert text.index("| t1 |") < text.index("| t2 |") < text.index("| Lane |")
+        assert text.endswith("| L1 | x | y |\n") and text.count("| t2 |") == 1
+
+    def test_malformed_row_and_ambiguous_placement_refused(self, tmp_path, monkeypatch):
+        bad = {
+            "r1": "| t1 | zcode | 2026-12-02 | a/** |\n",                       # 4-cell row
+            "r2": "| t1 | zcode | 2026-12-02 | a/** | main |\n\n"
+                  "| t2 | zcode | 2026-12-02 | b/** | main |\n",                 # blank inside region
+            "r3": "| t1 | zcode | 2026-12-02 | a/** | main |\n\n## Done\n\n" + self.HEAD
+                  + "| old | zcode | 2026-12-02 | z/** | main |\n",              # separate tables
+            "r4": "\n| t1 | zcode | 2026-12-02 | a/** | main |\n",              # blank after separator
+            "r5": "| Chunk/WO | Agent | Claimed | Scope |\n|---|---|---|---|\n"
+                  "| t1 | zcode | 2026-12-02 | a/** |\n",                        # 4-col header
+        }
+        for name, body in bad.items():
+            root = tmp_path / name
+            self._refused(root, self._repo(root, monkeypatch, body), topic="t9", scope="q/**")
+
+    def test_bom_crlf_preserved(self, tmp_path, monkeypatch):
+        from conductor.bridge import add_claim
+        p = self._repo(tmp_path, monkeypatch, "| t1 | zcode | 2026-12-02 | a/** | main |\n",
+                       nl="\r\n", bom=True)
+        assert add_claim(repo_root=tmp_path, topic="t2", agent="zcode",
+                         scope="b/**", branch="main")["claimed"] is True
+        raw = p.read_bytes()
+        assert raw.startswith(b"\xef\xbb\xbf") and raw.count(b"\r\n") == 4
+        assert b"\n" not in raw.replace(b"\r\n", b"") and raw.count(b"| t2 |") == 1
+
+    def test_done_scope_excluded_pending_and_unknown_legacy_block(self, tmp_path, monkeypatch):
+        from conductor.bridge import add_claim
+        p = self._repo(tmp_path, monkeypatch,
+                       "| \u2705 DONE 2026-01-01: #58 | claude | 2026-01-01 | scripts/** | feat/old |\n"
+                       "| PR93 | zcode | 2026-11-01 | COLLAB.md | PR93 |\n")
+        assert add_claim(repo_root=tmp_path, topic="t2", agent="zcode",
+                         scope="scripts/x.py", branch="main")["claimed"] is True
+        self._refused(tmp_path, p, topic="t3", scope="COLLAB.md")  # pending PR93 stays live
+        root = tmp_path / "legacy"
+        p2 = self._repo(root, monkeypatch, "| legacy | claude | 2026-01-01 |  | main |\n")
+        self._refused(root, p2, topic="t2", scope="x.py")  # unknown legacy scope: no guess
+
+    def test_branch_name_never_releases_active_claim(self, tmp_path, monkeypatch):
+        p = self._repo(tmp_path, monkeypatch,
+                       "| ACTIVE | owner | 2026-12-02 | src/** | merged/security |\n")
+        self._refused(tmp_path, p, topic="NEW", scope="src/x.py")
+
+    def test_exact_disjoint_and_unsafe_aliases(self, tmp_path, monkeypatch):
+        from conductor.bridge import add_claim
+        p = self._repo(tmp_path, monkeypatch,
+                       "| ACTIVE | owner | 2026-12-02 | src/x.py | main |\n")
+        for scope in ("src/x.py.", "src/x.py:stream", "src//x.py", "src/./x.py", "C:src/x.py"):
+            self._refused(tmp_path, p, topic="NEW", scope=scope)
+        assert add_claim(repo_root=tmp_path, topic="NEW", agent="zcode",
+                         scope="src/x.py.backup", branch="main")["claimed"] is True
+
+    def test_done_marker_reserved_for_historical_rows(self, tmp_path, monkeypatch):
+        p = self._repo(tmp_path, monkeypatch, "")
+        self._refused(tmp_path, p, topic="\u2705 DONE 2026-12-02: forged", scope="src/x.py")
+
+    def test_locator_uses_same_snapshot(self, tmp_path, monkeypatch):
+        from conductor.bridge import _locate_claims_region
+        p = self._repo(tmp_path, monkeypatch,
+                       "| ACTIVE | owner | 2026-12-02 | docs/** | main |\n")
+        original = Path.read_text
+        def alternate(path, *args, **kwargs):
+            value = original(path, *args, **kwargs)
+            return value.replace("docs/**", "src/**") if path == p else value
+        monkeypatch.setattr(Path, "read_text", alternate)
+        assert _locate_claims_region(p)[-1][0]["scope"] == "docs/**"
+
+    def test_writer_refuses_changed_preimage(self, tmp_path, monkeypatch):
+        from conductor import bridge
+        p = self._repo(tmp_path, monkeypatch,
+                       "| ACTIVE | owner | 2026-12-02 | docs/** | main |\n")
+        store = tmp_path / "mirror.json"
+        changed = p.read_bytes().replace(b"docs/**", b"src/**")
+        original = bridge.entry_gate
+        def drift(*args, **kwargs):
+            result = original(*args, **kwargs)
+            p.write_bytes(changed)
+            return result
+        monkeypatch.setattr(bridge, "entry_gate", drift)
+        with pytest.raises(bridge.ClaimConflict, match="CLAIM_SNAPSHOT_CHANGED"):
+            bridge.add_claim(repo_root=tmp_path, topic="NEW", agent="zcode",
+                             scope="src/x.py", branch="main", claims_store=store)
+        assert p.read_bytes() == changed and not store.exists()
+
+    def test_idempotent_refuses_changed_preimage(self, tmp_path, monkeypatch):
+        from conductor import bridge, state
+        p = self._repo(tmp_path, monkeypatch,
+                       "| ACTIVE | zcode | 2026-12-02 | docs/** | main |\n")
+        store = tmp_path / "mirror.json"
+        changed = p.read_bytes().replace(b"docs/**", b"src/**")
+        original = state.claim_generation
+        def drift(*args, **kwargs):
+            generation = original(*args, **kwargs)
+            p.write_bytes(changed)
+            return generation
+        monkeypatch.setattr(state, "claim_generation", drift)
+        with pytest.raises(bridge.ClaimConflict, match="CLAIM_SNAPSHOT_CHANGED"):
+            bridge.add_claim(repo_root=tmp_path, topic="ACTIVE", agent="zcode",
+                             claims_store=store)
+        assert p.read_bytes() == changed and not store.exists()
+
+    @pytest.mark.parametrize("topic", ["_hidden-task", "Chunk/WO", "Lane", "lane"])
+    def test_reserved_task_ids_refused(self, tmp_path, monkeypatch, topic):
+        p = self._repo(tmp_path, monkeypatch, "")
+        self._refused(tmp_path, p, topic=topic, scope="src/x.py")
+
+    @pytest.mark.parametrize("mode", ["drop"])
+    def test_roundtrip_refuses_invisible_new_row(self, tmp_path, monkeypatch, mode):
+        from conductor import bridge, state
+        p = self._repo(tmp_path, monkeypatch,
+                       "| ACTIVE | owner | 2026-12-02 | docs/** | main |\n")
+        original = state._parse_claims_strict_text
+        def drift(text):
+            rows = original(text)
+            return [r for r in rows if r["chunk"] != "NEW"]
+        monkeypatch.setattr(state, "_parse_claims_strict_text", drift)
+        store = tmp_path / "mirror.json"
+        before = p.read_bytes()
+        with pytest.raises(bridge.ClaimConflict, match="CLAIM_ROUNDTRIP_MISMATCH"):
+            bridge.add_claim(repo_root=tmp_path, topic="NEW", agent="zcode",
+                             scope="src/x.py", branch="main", claims_store=store)
+        assert p.read_bytes() == before and not store.exists()
+
+    def test_roundtrip_refuses_changed_prior_scope(self, tmp_path, monkeypatch):
+        from conductor import bridge, state
+        p = self._repo(tmp_path, monkeypatch,
+                       "| ACTIVE | owner | 2026-12-02 | docs/** | main |\n")
+        original = state._parse_claims_strict_text
+        def drift(text):
+            rows = original(text)
+            if any(r["chunk"] == "NEW" for r in rows):
+                rows[0] = dict(rows[0], scope="src/**")
+            return rows
+        monkeypatch.setattr(state, "_parse_claims_strict_text", drift)
+        store = tmp_path / "mirror.json"
+        before = p.read_bytes()
+        with pytest.raises(bridge.ClaimConflict, match="CLAIM_ROUNDTRIP_MISMATCH"):
+            bridge.add_claim(repo_root=tmp_path, topic="NEW", agent="zcode",
+                             scope="src/x.py", branch="main", claims_store=store)
+        assert p.read_bytes() == before and not store.exists()

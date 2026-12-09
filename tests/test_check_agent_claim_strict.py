@@ -1,0 +1,123 @@
+"""WO #58 follow-up: the claim hook consumes the SAME strict reader as the writer.
+
+Invariants (candidate, synthetic fixtures only — no live COLLAB is touched):
+  * a durable row the strict reader rejects (wrong width) is unevaluable
+    authority, never an empty claim set  -> DURABLE_CLAIMS_UNREADABLE, exit 2
+  * only the EXACT dated historical markers `✅ DONE YYYY-MM-DD:` and
+    `✅ **DONE YYYY-MM-DD:` release a row from collision; near-misses (DONE
+    without date, "done" lowercase, a branch named *-done, scope=done, and
+    a bracketed `[**]`) stay LIVE and keep blocking
+  * a `_`-prefixed row is a placeholder/retired row (same rule as the reader)
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+HOOK = REPO_ROOT / "scripts" / "hooks" / "check_agent_claim.py"
+
+HEAD = "# C\n\n| Chunk/WO | Agent | Claimed | Scope | Branch / PR |\n|---|---|---|---|---|\n"
+
+
+def _run(tmp_path: Path, collab: str, file_path: str = "scripts/lib/foo.py") -> subprocess.CompletedProcess:
+    durable = tmp_path / "COLLAB.md"
+    durable.write_text(collab, encoding="utf-8")
+    env = dict(os.environ)
+    env.pop("HOOK_SKIP", None)
+    env.pop("AWIKI_CLAIM_GATE", None)
+    env["AWIKI_AGENT"] = "tester"
+    env["AWIKI_DURABLE_CLAIMS_FILE"] = str(durable)
+    env["AWIKI_CLAIMS_STORE"] = str(tmp_path / "claims.json")
+    payload = {"tool_name": "Edit", "tool_input": {"file_path": file_path}, "cwd": str(tmp_path)}
+    return subprocess.run(
+        [sys.executable, str(HOOK)], input=json.dumps(payload),
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        env=env, cwd=str(tmp_path), timeout=30,
+    )
+
+
+# ---------------------------------------------------------------- strict reader
+
+
+def test_narrow_foreign_row_fails_closed_instead_of_vanishing(tmp_path):
+    """Lenient parse put the scope in the `claimed` column and PASSED (fail-open)."""
+    r = _run(tmp_path, HEAD + "| TASK-58 | other_agent | scripts/lib/** |\n")
+    assert r.returncode == 2, r.stderr
+    assert "DURABLE_CLAIMS_UNREADABLE" in r.stderr
+
+
+def test_narrow_row_fails_closed_even_on_unrelated_shared_path(tmp_path):
+    r = _run(tmp_path, HEAD + "| X | y | z |\n", file_path="skills/awiki/a/SKILL.md")
+    assert r.returncode == 2, r.stderr
+    assert "DURABLE_CLAIMS_UNREADABLE" in r.stderr
+
+
+def test_well_formed_foreign_row_still_blocks(tmp_path):
+    r = _run(tmp_path, HEAD + "| TASK-58 | other_agent | 2026-09-27 | scripts/lib/** | feat/x |\n")
+    assert r.returncode == 2, r.stderr
+    assert "DURABLE CLAIM COLLISION" in r.stderr
+    assert "other_agent" in r.stderr
+
+
+# ---------------------------------------------------------------- release marker
+
+LIVE = "| TASK-58 | other_agent | 2026-09-27 | scripts/lib/** | main |\n"
+
+
+def test_exact_dated_done_marker_is_not_a_collision(tmp_path):
+    r = _run(tmp_path, HEAD + "| \u2705 DONE 2026-11-01: TASK-58 | other_agent | 2026-09-27 | scripts/lib/** | main |\n")
+    assert r.returncode == 0, r.stderr
+    assert "DURABLE CLAIM COLLISION" not in r.stderr
+
+
+def test_exact_dated_done_marker_with_bold_is_not_a_collision(tmp_path):
+    r = _run(tmp_path, HEAD + "| \u2705 **DONE 2026-12-02: Issue #58** | other_agent | 2026-09-27 | scripts/lib/** | main |\n")
+    assert r.returncode == 0, r.stderr
+    assert "DURABLE CLAIM COLLISION" not in r.stderr
+
+
+def test_near_miss_markers_are_live_and_keep_blocking(tmp_path):
+    """Never infer release from spelling: only the exact dated marker counts."""
+    for chunk in (
+        "DONE 2026-11-01: no check emoji",
+        "\u2705 DONE: no date",
+        "\u2705 done 2026-11-01: lowercase",
+        "\u2705 DONE 2026-1-1: loose date",
+        "TASK-58 (done)",
+        "\u2705 DONE 2026-11-01 TASK-58",  # no colon after date
+    ):
+        r = _run(tmp_path, HEAD + f"| {chunk} | other_agent | 2026-09-27 | scripts/lib/** | main |\n")
+        assert r.returncode == 2, (chunk, r.stderr)
+        assert "DURABLE CLAIM COLLISION" in r.stderr, chunk
+
+
+def test_branch_named_done_or_scope_done_does_not_release(tmp_path):
+    r = _run(tmp_path, HEAD + "| TASK-58 | other_agent | 2026-09-27 | scripts/lib/** | feat/task-58-done |\n")
+    assert r.returncode == 2, r.stderr
+    r = _run(tmp_path, HEAD + "| TASK-58 | other_agent | 2026-09-27 | scripts/lib/**; done | main |\n")
+    assert r.returncode == 2, r.stderr
+
+
+def test_done_marker_on_other_row_does_not_release_live_row(tmp_path):
+    body = ("| \u2705 DONE 2026-11-01: OLD-1 | someone | 2026-09-01 | docs/** | main |\n"
+            + LIVE)
+    r = _run(tmp_path, HEAD + body)
+    assert r.returncode == 2, r.stderr
+    assert "other_agent" in r.stderr
+
+
+def test_underscore_prefixed_row_is_retired(tmp_path):
+    r = _run(tmp_path, HEAD + "| _TASK-58 | other_agent | 2026-09-27 | scripts/lib/** | main |\n")
+    assert r.returncode == 0, r.stderr
+    assert "DURABLE CLAIM COLLISION" not in r.stderr
+
+
+def test_own_exact_done_row_does_not_satisfy_shared_surface_warning(tmp_path):
+    """A retired row is not a live own-claim: the shared-surface nudge stays."""
+    r = _run(tmp_path, HEAD + "| \u2705 DONE 2026-11-01: TASK-58 | tester | 2026-09-27 | scripts/lib/** | main |\n")
+    assert r.returncode == 0, r.stderr
+    assert "claim" in r.stderr.lower()

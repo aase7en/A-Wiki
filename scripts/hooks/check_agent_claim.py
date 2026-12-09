@@ -135,11 +135,35 @@ def _durable_claims(workspace_root: Path | str | None = None) -> list[dict]:
         return []
     try:
         sys.path.insert(0, str(REPO_ROOT))
-        from conductor.state import parse_claims
-        return parse_claims(path)
+        # Same strict reader as the durable writer (conductor.bridge): a wrong-width
+        # row is unevaluable authority, never an invisible claim. A lenient read
+        # once shifted a 3-cell foreign row so its scope became the `claimed`
+        # column and the edit passed (fail-open).
+        from conductor.state import parse_claims_strict
+        return _live_only(parse_claims_strict(path))
     except Exception as exc:
         raise DurableClaimsUnavailable(
             f"existing durable claims file is unreadable/unparseable: {path}") from exc
+
+
+def _live_only(claims: list[dict]) -> list[dict]:
+    """Drop retired rows; never infer release from anything but the exact marker.
+
+    Retired = `_`-prefixed placeholder (the reader's own rule) or the exact
+    dated historical marker defined once in conductor.bridge._DONE_MARKER:
+    `✅ DONE YYYY-MM-DD:` or `✅ **DONE YYYY-MM-DD:` (the two forms
+    found in COLLAB.md). A bracketed `[**]` is NOT a historical form and
+    does NOT release. Branch spelling (`*-done`), lowercase "done", a scope
+    of `done`, or DONE without a date are NOT release.
+    """
+    from conductor.bridge import _DONE_MARKER
+    live = []
+    for claim in claims:
+        chunk = str(claim.get("chunk", "")).strip()
+        if chunk.startswith("_") or _DONE_MARKER.match(chunk):
+            continue
+        live.append(claim)
+    return live
 
 
 def _relative_path(file_path: str, workspace_root: Path | str | None = None) -> str:

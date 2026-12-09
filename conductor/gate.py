@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from .state import parse_claims, list_branches
+from .state import ClaimLookupError, parse_claims_strict, list_branches
 
 
 def _slug(topic: str) -> str:
@@ -21,7 +21,22 @@ def entry_gate(repo_root: Path | None = None, topic: str = "",
                agent: str = "unknown") -> dict:
     root = Path(repo_root) if repo_root else Path.cwd()
     collab = root / "COLLAB.md"
-    claims = parse_claims(collab)
+    # Same strict reader + release rule as the durable writer and the claim
+    # hook. Unevaluable authority (wrong-width row, bad encoding) is a NO-GO,
+    # never an empty claim set; a retired row (exact dated DONE marker or a
+    # `_`-prefixed placeholder) is not a live conflict.
+    collab_ok = True
+    claims: list[dict] = []
+    if collab.is_file():
+        try:
+            claims = parse_claims_strict(collab)
+        except ClaimLookupError:
+            collab_ok = False
+        else:
+            from .bridge import _DONE_MARKER
+            claims = [c for c in claims
+                      if not c["chunk"].strip().startswith("_")
+                      and not _DONE_MARKER.match(c["chunk"].strip())]
     branches = list_branches(root)
 
     topic_slug = _slug(topic)
@@ -37,7 +52,7 @@ def entry_gate(repo_root: Path | None = None, topic: str = "",
             conflicts.append(f"branch:{b}")
 
     checks = {
-        "collab_read": collab.is_file(),
+        "collab_read": collab.is_file() and collab_ok,
         "no_conflict": not conflicts,
         "agent_named": bool(agent and agent != "unknown"),
     }

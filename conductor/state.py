@@ -66,6 +66,11 @@ def parse_claims_strict(collab: Path) -> list[dict]:
         text = collab.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeError) as exc:
         raise ClaimLookupError(f"CLAIM_TABLE_UNAVAILABLE: {exc}") from None
+    return _parse_claims_strict_text(text)
+
+
+def _parse_claims_strict_text(text: str) -> list[dict]:
+    """Parse the exact already-decoded snapshot; no filesystem access."""
     claims: list[dict] = []
     width = 0
     lines = text.splitlines()

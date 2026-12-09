@@ -310,6 +310,138 @@ def add_claim(repo_root: Path | None = None, topic: str = "",
         )
 
 
+_DONE_MARKER = re.compile(r"^\u2705\s+(?:\*\*)?DONE\s+\d{4}-\d{2}-\d{2}:")
+_SCOPE_META = re.compile(r"[*?\[]")
+_SEP_CELL = re.compile(r":?-+:?")
+
+
+def _cells(line: str) -> list[str]:
+    body = line.strip()
+    return [c.strip() for c in (body[1:-1] if body.endswith("|") else body[1:]).split("|")]
+
+
+def _scope_pattern(item: str) -> str | None:
+    """Slash/case-normalized fnmatch pattern for one scope item; None = unsafe/unknown."""
+    pat = item.strip().replace("\\", "/").lower()
+    if not pat or pat[0] in "/~" or re.match(r"^[a-z]:", pat):
+        return None
+    if ":" in pat or any(ord(ch) < 32 or ord(ch) == 127 for ch in pat):
+        return None
+    if any(part in ("", ".", "..") or part.endswith((".", " "))
+           for part in pat.split("/")):
+        return None
+    return pat
+
+
+def _may_overlap(a: str, b: str) -> bool:
+    """Conservative glob intersection, exact matching when one side is literal."""
+    from fnmatch import fnmatchcase
+
+    def forms(pattern: str) -> tuple[str, ...]:
+        return (pattern, pattern[:-3]) if pattern.endswith("/**") else (pattern,)
+
+    def prefix(pattern: str) -> str:
+        marker = _SCOPE_META.search(pattern)
+        return pattern[:marker.start()] if marker else pattern
+
+    for x in forms(a):
+        for y in forms(b):
+            if not _SCOPE_META.search(x):
+                if fnmatchcase(x, y):
+                    return True
+            elif not _SCOPE_META.search(y):
+                if fnmatchcase(y, x):
+                    return True
+            else:
+                xp, yp = prefix(x), prefix(y)
+                if xp.startswith(yp) or yp.startswith(xp):
+                    return True
+    return False
+
+
+def _require_scope_disjoint(claims: list[dict], topic: str, scope: str) -> None:
+    """Fail closed when scope may intersect any live claim (any owner, any task)."""
+    from .state import _scope_items
+    requested = []
+    for item in _scope_items(scope):
+        pat = _scope_pattern(item)
+        if pat is None:
+            raise ClaimConflict(f"scope item cannot be checked safely: {item!r}")
+        requested.append(pat)
+    for c in claims:
+        if c["chunk"].strip() == topic or _DONE_MARKER.match(c["chunk"].strip()):
+            continue  # own row (idempotent) or explicit historical DONE
+        items = _scope_items(c["scope"])
+        if not items:
+            raise ClaimConflict(f"live claim {c['chunk']!r} has no scope; cannot prove disjoint")
+        for item in items:
+            pat = _scope_pattern(item)
+            if pat is None:
+                raise ClaimConflict(
+                    f"live claim {c['chunk']!r} has unrecognised scope {item!r}; cannot prove disjoint")
+            if any(_may_overlap(r, pat) for r in requested):
+                raise ClaimConflict(
+                    f"scope overlaps live claim {c['chunk']!r} ({c['agent']}): {item!r}")
+
+
+def _locate_claims_region(collab: Path):
+    """Read-only. Return (lines keepends, insert_at, bom, newline, raw, claims).
+    Rejects: !=1 claims header, header !=5 cols, missing/non-adjacent separator,
+    wrong-width rows, blank lines inside region, a table resuming after the
+    region, or disagreement with parse_claims_strict."""
+    from .state import ClaimLookupError, _parse_claims_strict_text
+    try:
+        raw = collab.read_bytes()
+        text = raw.decode("utf-8-sig")
+    except (OSError, UnicodeError) as exc:
+        raise ClaimConflict(f"CLAIM_TABLE_UNAVAILABLE: {exc}") from None
+    try:
+        claims = _parse_claims_strict_text(text)
+    except ClaimLookupError as exc:
+        raise ClaimConflict(str(exc)) from None
+    lines = text.splitlines(keepends=True)
+    headers = [i for i, l in enumerate(lines)
+               if l.strip().startswith("|") and _cells(l)[0].lower() == "chunk/wo"]
+    if len(headers) != 1:
+        raise ClaimConflict(f"CLAIM_TABLE_AMBIGUOUS: {len(headers)} claims headers, expected exactly 1")
+    h = headers[0]
+    if len(_cells(lines[h])) != 5 or h + 1 >= len(lines) or not lines[h + 1].strip().startswith("|"):
+        raise ClaimConflict("CLAIM_TABLE_MALFORMED: 5-column claims header with separator required")
+    sep = _cells(lines[h + 1])
+    if len(sep) != 5 or not all(_SEP_CELL.fullmatch(c) for c in sep):
+        raise ClaimConflict("CLAIM_TABLE_MALFORMED: separator must follow claims header directly")
+    newline = "\r\n" if lines[h + 1].endswith("\r\n") else "\n"
+    end = h + 2
+    while end < len(lines) and lines[end].strip().startswith("|"):
+        cells = _cells(lines[end])
+        if cells[0].lower() == "lane":
+            break
+        if len(cells) != 5:
+            raise ClaimConflict(f"CLAIM_TABLE_MALFORMED: line {end + 1} has {len(cells)} cells, expected 5")
+        end += 1
+    nxt = end
+    while nxt < len(lines) and not lines[nxt].strip():
+        nxt += 1
+    if (nxt < len(lines) and lines[nxt].strip().startswith("|")
+            and _cells(lines[nxt])[0].lower() != "lane"):
+        raise ClaimConflict(f"CLAIM_TABLE_AMBIGUOUS: table resumes after blank line {nxt + 1}")
+    rows = [_cells(l) for l in lines[h + 2:end]]
+    live = sum(1 for c in rows if not c[0].startswith("_")
+               and not all(_SEP_CELL.fullmatch(x) for x in c))
+    if live != len(claims):
+        raise ClaimConflict("CLAIM_TABLE_AMBIGUOUS: strict reader disagrees with located region")
+    return lines, end, raw.startswith(b"\xef\xbb\xbf"), newline, raw, claims
+
+def _require_claim_snapshot(collab: Path, expected: bytes) -> None:
+    """Reject observed drift; this is not an atomic publication CAS."""
+    try:
+        actual = collab.read_bytes()
+    except OSError as exc:
+        raise ClaimConflict("CLAIM_SNAPSHOT_UNAVAILABLE") from exc
+    if actual != expected:
+        raise ClaimConflict("CLAIM_SNAPSHOT_CHANGED")
+
+
 def _add_claim_unlocked(repo_root: Path | None = None, topic: str = "",
               agent: str = "unknown", scope: str = "<scope>",
               branch: str = "<branch>",
@@ -322,12 +454,18 @@ def _add_claim_unlocked(repo_root: Path | None = None, topic: str = "",
         raise ClaimConflict("COLLAB.md missing — claim requires the continuity table")
 
     topic = _validate_claim_scalar("task id", topic)
+    if _DONE_MARKER.match(topic):
+        raise ClaimConflict("historical DONE marker is reserved")
+    if topic.startswith("_") or topic.casefold() in {"chunk/wo", "lane"}:
+        raise ClaimConflict("CLAIM_TASK_ID_RESERVED")
     agent = _validate_claim_scalar("agent", agent)
     if agent.lower() == "unknown":
         raise ClaimConflict("durable claim requires a named agent/owner")
     scope = _validate_claim_scope(scope, allow_placeholder=True)
     branch = _validate_claim_scalar("branch", branch, allow_placeholder=True)
-    claims = parse_claims(collab)
+    # Strict table read + placement under the writer lock; lenient parse_claims
+    # is no longer consulted for any durable decision.
+    lines, insert_at, bom, newline, preimage, claims = _locate_claims_region(collab)
     exact_matches = [c for c in claims if c["chunk"].strip() == topic]
     if len(exact_matches) > 1:
         raise ClaimConflict(f"duplicate/ambiguous durable claim rows for {topic!r}")
@@ -338,7 +476,7 @@ def _add_claim_unlocked(repo_root: Path | None = None, topic: str = "",
                 raise ClaimConflict(
                     f"exact task id case mismatch: durable={durable_task!r}, requested={topic!r}")
             continue
-        if c["agent"].strip().lower() != agent.strip().lower():
+        if c["agent"].strip().lower() != agent.lower():
             raise ClaimConflict(f"'{topic}' already claimed by {c['agent']!r}")
         if scope != "<scope>":
             requested_scope = [part.strip() for part in scope.split(";") if part.strip()]
@@ -353,11 +491,13 @@ def _add_claim_unlocked(repo_root: Path | None = None, topic: str = "",
                 f"'{topic}' branch mismatch: durable={c['branch']!r}, requested={branch!r}")
         _require_branch_ref(root, durable_branch)
         _require_checkout_branch(root, durable_branch)
+        _require_scope_disjoint(claims, topic, c["scope"])  # fail closed before mirror
         from .state import ClaimLookupError, claim_generation
         try:
             generation = claim_generation(root, topic)
         except ClaimLookupError as exc:
             raise ClaimConflict(str(exc)) from None
+        _require_claim_snapshot(collab, preimage)
         mirror = _mirror_local_claim(
             topic=topic, agent=agent, scope=c["scope"], generation=generation,
             claims_store=claims_store, goal=cache_goal, phase=phase,
@@ -372,6 +512,7 @@ def _add_claim_unlocked(repo_root: Path | None = None, topic: str = "",
         raise ClaimConflict("new durable claim requires an exact branch")
     _require_branch_ref(root, branch)
     _require_checkout_branch(root, branch)
+    _require_scope_disjoint(claims, topic, scope)  # fail closed before any write/mirror
     from .state import ClaimLookupError, require_complete_claim_history
     try:
         require_complete_claim_history(root)
@@ -384,23 +525,27 @@ def _add_claim_unlocked(repo_root: Path | None = None, topic: str = "",
             raise ClaimConflict("conflict with live claim: " + "; ".join(verdict["conflicts"]))
         raise ClaimConflict("entry gate rejected durable claim: named owner/continuity required")
 
-    row = f"| {topic} | {agent} | {date.today().isoformat()} | {scope} | {branch} |\n"
-    text = collab.read_text(encoding="utf-8")
-    lines = text.splitlines(keepends=True)
-    last_table = 0
-    in_claims = False
-    for i, line in enumerate(lines):
-        if line.startswith("|") and "chunk/wo" in line.lower():
-            in_claims = True
-        if in_claims and line.strip().startswith("|"):
-            last_table = i
-    if last_table == 0:
-        raise ClaimConflict("claims table not found in COLLAB.md")
-    lines.insert(last_table + 1, row)
-    collab.write_text("".join(lines), encoding="utf-8")
+    claimed = date.today().isoformat()
+    row = f"| {topic} | {agent} | {claimed} | {scope} | {branch} |{newline}"
+    if not lines[insert_at - 1].endswith("\n"):
+        lines[insert_at - 1] += newline
+    lines.insert(insert_at, row)
+    postimage = (b"\xef\xbb\xbf" if bom else b"") + "".join(lines).encode("utf-8")
+    from .state import _parse_claims_strict_text
+    expected_row = {"chunk": topic, "agent": agent, "claimed": claimed,
+                    "scope": scope, "branch": branch}
+    try:
+        proposed_claims = _parse_claims_strict_text(postimage.decode("utf-8-sig"))
+    except ClaimLookupError as exc:
+        raise ClaimConflict(str(exc)) from None
+    if proposed_claims != claims + [expected_row]:
+        raise ClaimConflict("CLAIM_ROUNDTRIP_MISMATCH")
+    _require_claim_snapshot(collab, preimage)
+    collab.write_bytes(postimage)
 
     from .state import claim_generation
     generation = claim_generation(root, topic)
+    _require_claim_snapshot(collab, postimage)
     mirror = _mirror_local_claim(
         topic=topic, agent=agent, scope=scope, generation=generation,
         claims_store=claims_store, goal=cache_goal, phase=phase,
