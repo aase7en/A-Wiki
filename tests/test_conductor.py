@@ -1464,6 +1464,209 @@ class TestSharedWorktreeScenarios:
                         scope="scripts/x.py", branch="feature/other")
         assert "T-B" not in (other / "COLLAB.md").read_text(encoding="utf-8")
 
+    def test_s1h_ref_that_exists_but_cannot_be_read_is_not_absent(self, tmp_path):
+        """Fail closed. Ref existence is asked with `for-each-ref`, because for
+        a ref that exists but cannot be read (here: the loose ref file is made
+        unreadable) `show-ref --quiet` exits 1, the SAME code as "no such ref",
+        and a real accepted line was silently skipped. `for-each-ref` reports
+        the broken ref on stderr, which is the signal that separates the two.
+        Both the writer and the hook must see this as unreadable, never absent.
+        """
+        import subprocess
+        from conductor.bridge import ClaimConflict, _authority_claims
+        root, other = self._shared_repo(tmp_path)
+        self._publish_on_main(root)
+        loose = root / ".git" / "refs" / "heads" / "main"
+        loose.chmod(0o000)
+        try:
+            assert subprocess.run(
+                ["git", "show-ref", "--verify", "--quiet", "refs/heads/main"],
+                cwd=root, capture_output=True).returncode == 1  # the conflation
+
+            with pytest.raises(ClaimConflict, match="cannot be read"):
+                _authority_claims(other)                      # writer
+            with pytest.raises(ClaimConflict, match="cannot be read"):
+                _authority_claims(other, table_absent_ok=True)  # hook
+            with pytest.raises(ClaimConflict, match="cannot be read"):
+                self._claim(other, topic="T-B", agent="zcode",
+                            scope="scripts/x.py", branch="feature/other")
+            assert "T-B" not in (other / "COLLAB.md").read_text(encoding="utf-8")
+        finally:
+            loose.chmod(0o644)
+
+    def test_s1i_unreadable_root_tree_is_not_an_absent_table(self, tmp_path):
+        """Fail closed. The tree probe `rev-parse --verify <ref>:COLLAB.md` is
+        three-way, and only ONE of its codes means absent: 0 the tree has the
+        path, 1 the tree genuinely lacks it, anything else (128) the tree
+        itself could not be read. A corrupt root tree gave 128, was treated as
+        "no table", and left the workspace claim-free."""
+        import subprocess
+        from conductor.bridge import ClaimConflict, _authority_claims
+        root, other = self._shared_repo(tmp_path)
+        self._publish_on_main(root)
+        tip = subprocess.run(["git", "rev-parse", "refs/heads/main"], cwd=root,
+                             check=True, capture_output=True, text=True).stdout.strip()
+        tree = subprocess.run(["git", "rev-parse", f"{tip}^{{tree}}"], cwd=root,
+                              check=True, capture_output=True, text=True).stdout.strip()
+        obj = root / ".git" / "objects" / tree[:2] / tree[2:]
+        obj.chmod(0o644)
+        obj.write_bytes(b"broken tree")
+        assert subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", "refs/heads/main:COLLAB.md"],
+            cwd=root, capture_output=True).returncode != 1  # 128, not "absent"
+
+        with pytest.raises(ClaimConflict, match="commit's tree"):
+            _authority_claims(other)                          # writer
+        with pytest.raises(ClaimConflict, match="commit's tree"):
+            _authority_claims(other, table_absent_ok=True)    # hook
+
+    # ---- clones, a stale remote-tracking ref, and a lost ACK with a conflict
+
+    def _origin_and_clone(self, tmp_path):
+        """A bare ORIGIN plus a CLONE of it: two repositories with separate
+        object stores, the shape every real checkout has and no earlier
+        fixture did. Returns (origin, clone)."""
+        import subprocess
+
+        def git(cwd, *args):
+            subprocess.run(["git", "-c", "user.email=noreply", "-c", "user.name=T", *args],
+                           cwd=cwd, check=True, capture_output=True)
+
+        seed = tmp_path / "seed"
+        seed.mkdir()
+        git(seed, "init", "-b", "main")
+        (seed / "COLLAB.md").write_text(self.HEAD, encoding="utf-8")
+        git(seed, "add", "COLLAB.md")
+        git(seed, "commit", "-m", "seed")
+        origin = tmp_path / "origin.git"
+        git(seed, "clone", "--bare", str(seed), str(origin))
+        clone = tmp_path / "clone"
+        git(tmp_path, "clone", str(origin), str(clone))
+        return origin, clone
+
+    def _publish_to_origin(self, origin, tmp_path):
+        """Publish T-A (scripts/**) straight on the bare origin's main."""
+        import subprocess
+
+        def git(cwd, *args):
+            subprocess.run(["git", "-c", "user.email=noreply", "-c", "user.name=T", *args],
+                           cwd=cwd, check=True, capture_output=True)
+
+        work = tmp_path / "publish"
+        git(tmp_path, "clone", str(origin), str(work))
+        git(work, "config", "user.email", "noreply")
+        git(work, "config", "user.name", "T")
+        assert self._claim(work, topic="T-A", agent="zcode", scope="scripts/**")["claimed"]
+        git(work, "add", "COLLAB.md")
+        git(work, "commit", "-m", "publish T-A")
+        git(work, "push", "origin", "main")
+
+    def test_s3_clone_refuses_an_overlap_with_a_claim_published_on_its_origin(
+            self, tmp_path):
+        """The CLONE half of "worktrees and clones", which no earlier test
+        exercised: every fixture used linked worktrees of one repository. Here
+        the claim lives in a separate repository (the origin) and reaches the
+        clone only through `refs/remotes/origin/main`, the FIRST ref the
+        authority helper prefers and the one no fixture had ever populated.
+        The clone's own table does not contain the row."""
+        import subprocess
+        from conductor.bridge import ClaimConflict
+        origin, clone = self._origin_and_clone(tmp_path)
+        self._publish_to_origin(origin, tmp_path)
+        subprocess.run(["git", "fetch", "--quiet", "origin"], cwd=clone,
+                       check=True, capture_output=True)
+        assert "T-A" not in (clone / "COLLAB.md").read_text(encoding="utf-8")
+
+        with pytest.raises(ClaimConflict, match="scripts/\\*\\*"):
+            self._claim(clone, topic="T-B", agent="zcode", scope="scripts/x.py")
+        assert "T-B" not in (clone / "COLLAB.md").read_text(encoding="utf-8")
+
+    def test_s4_stale_remote_tracking_ref_cannot_grant_an_overlap(self, tmp_path):
+        """STALE PUBLICATION as the integrator means it, not merely a sibling
+        checkout that has not merged main. The claim IS on the origin; this
+        clone's `refs/remotes/origin/main` predates it because nothing was
+        fetched. The authority view reads the local tracking ref, so the
+        fence CANNOT see the published claim from Git alone. That is the
+        documented limit of a point-in-time read, and this test PINS it so
+        nobody mistakes the green S3 for proof that a stale clone is safe.
+        It also records what IS enforced: a fetch is required before a claim,
+        and after it the overlap is refused."""
+        import subprocess
+        origin, clone = self._origin_and_clone(tmp_path)
+        self._publish_to_origin(origin, tmp_path)
+
+        # Before any fetch: the tracking ref does not know about T-A.
+        stale = subprocess.run(["git", "show", "origin/main:COLLAB.md"], cwd=clone,
+                               capture_output=True, text=True).stdout
+        assert "T-A" not in stale
+
+        # After a fetch the fence sees it. A fetch-before-claim is therefore a
+        # hard requirement of the process, which the work order states.
+        subprocess.run(["git", "fetch", "--quiet", "origin"], cwd=clone,
+                       check=True, capture_output=True)
+        from conductor.bridge import ClaimConflict
+        with pytest.raises(ClaimConflict, match="scripts/\\*\\*"):
+            self._claim(clone, topic="T-B", agent="zcode", scope="scripts/x.py")
+
+    def test_s5_lost_ack_then_a_conflicting_claim_is_refused_not_replayed(
+            self, tmp_path, monkeypatch):
+        """The CONFLICT half of "lost ACK recovery without blind replay",
+        which S2 does not cover (S2 retries into an unchanged world). Here the
+        ACK is lost, and BEFORE the retry another writer publishes an
+        overlapping scope under a different task id. The retry must not
+        blindly replay, and must not silently win: it refuses, the other
+        writer's row is intact, and exactly one row exists for each task."""
+        import subprocess
+        root, other = self._shared_repo(tmp_path)
+
+        def crash(**_kwargs):
+            raise OSError("crash before mirror")
+        monkeypatch.setattr("agent_claims.acquire_or_refresh", crash)
+        published = self._claim(root, topic="T-R", agent="zcode", scope="src/**")
+        assert published["claimed"] is True
+        assert published["cache_state"] == "PARTIAL_UNRECONCILED"
+        monkeypatch.undo()
+
+        # The other writer publishes an overlapping scope meanwhile, and it is
+        # accepted on the line that this worktree will see.
+        (other / "COLLAB.md").write_text(
+            self.HEAD + "| T-R | zcode | 2026-12-02 | src/** | main |\n"
+            "| T-O | other_agent | 2026-12-02 | src/generated/** | main |\n",
+            encoding="utf-8")
+        subprocess.run(["git", "add", "COLLAB.md"], cwd=other, check=True, capture_output=True)
+        subprocess.run(["git", "-c", "user.email=n", "-c", "user.name=T", "commit", "-qm", "other"],
+                       cwd=other, check=True, capture_output=True)
+
+        # Retry in the first worktree with the SAME scope: idempotent, and it
+        # must not pull the other writer's row into this checkout.
+        again = self._claim(root, topic="T-R", agent="zcode", scope="src/**")
+        assert again["already"] is True
+        assert again["generation"] == published["generation"]
+        text = (root / "COLLAB.md").read_text(encoding="utf-8")
+        assert text.count("| T-R |") == 1
+        assert "T-O" not in text, "the other writer's row must not be copied in"
+
+        # Now bring the other writer's line in, so BOTH rows are visible here.
+        # A blind replay would re-assert T-R and call it converged. It must
+        # not: the fence checks the requested scope against EVERY live row,
+        # including the other writer's narrower one, so even the idempotent
+        # retry is refused and the table stays byte-identical. That is the
+        # overlap invariant ("one effective grant at most") applied to the
+        # recovery path, and it is why recovery after a lost ACK is a
+        # reconcile-by-a-human, never a replay.
+        merged = self.HEAD + text.split(self.HEAD, 1)[1].rstrip("\n") + "\n" \
+            + "| T-O | other_agent | 2026-12-02 | src/generated/** | main |\n"
+        (root / "COLLAB.md").write_text(merged, encoding="utf-8")
+        before = (root / "COLLAB.md").read_text(encoding="utf-8")
+        from conductor.bridge import ClaimConflict
+        with pytest.raises(ClaimConflict, match="T-O"):
+            self._claim(root, topic="T-R", agent="zcode", scope="src/**")
+        # A new claim inside the overlap is refused too; the fence names the
+        # first row it hits, which may be T-R or T-O, so only assert refusal.
+        with pytest.raises(ClaimConflict, match="scope overlaps live claim"):
+            self._claim(root, topic="T-N", agent="zcode", scope="src/generated/x.py")
+        assert (root / "COLLAB.md").read_text(encoding="utf-8") == before
+
     def test_s2_crash_after_publish_converges_on_the_durable_row(self, tmp_path, monkeypatch):
         root, _other = self._shared_repo(tmp_path)
         store = root / "mirror.json"

@@ -452,13 +452,19 @@ def _authority_claims(root: Path, *, table_absent_ok: bool = False) -> list[dict
         return []
 
     for ref in _AUTHORITY_REFS:
-        exists = _git("show-ref", "--verify", "--quiet", ref)
-        if exists.returncode == 1:
-            continue  # no such ref: legitimately absent, try the next one
-        if exists.returncode != 0:
-            # 128 or anything else, and we ARE in a repository: the ref store
-            # itself could not be read. That is an unevaluable authority.
+        # Ref existence is asked with `for-each-ref`, not `show-ref`. For a ref
+        # that exists but cannot be read (an unreadable loose ref file) both
+        # exit non-zero, but only `for-each-ref` says so on stderr
+        # ("warning: ignoring broken ref ..."), which is the signal that tells
+        # "no such ref" apart from "a ref I cannot read". `show-ref --quiet`
+        # reports both as exit 1 and so silently skipped a real accepted line.
+        listing = _git("for-each-ref", "--format=%(objectname)", ref)
+        if listing.returncode != 0:
             raise _unreadable(ref, "cannot read the reference store")
+        if "broken ref" in listing.stderr:
+            raise _unreadable(ref, "ref exists but cannot be read")
+        if not listing.stdout.strip():
+            continue  # no such ref: legitimately absent, try the next one
         # The ref exists. From here on nothing may be mistaken for "absent".
         tip = _git("rev-parse", "--verify", f"{ref}^{{commit}}")
         if tip.returncode != 0:
@@ -466,15 +472,22 @@ def _authority_claims(root: Path, *, table_absent_ok: bool = False) -> list[dict
         proc = _git("show", f"{ref}:COLLAB.md")
         if proc.returncode != 0:
             # The read failed. Is the table ABSENT, or present but unreadable?
-            # Ask the tree, never the blob: `rev-parse <ref>:<path>` answers from
-            # the committed tree, so it says "present" for a corrupt blob, an
-            # unreadable blob, and a blob that a partial clone cannot fetch.
+            # Ask the tree, never from the blob: `rev-parse <ref>:<path>` answers
+            # from the committed tree, so it says "present" for a corrupt blob,
+            # an unreadable blob, and a blob a partial clone cannot fetch.
             # (`cat-file -e` needs the blob, and reports all three of those as
             # missing, which made an unreadable table look like none at all.)
+            #
+            # Exit codes of the tree probe are three-way, and only one is
+            # "absent":  0 = the tree has the path;  1 = the tree genuinely
+            # lacks it;  anything else (128) = the tree itself could not be
+            # read, which is an unevaluable authority and never an absence.
             why = "cannot read the accepted claims table"
             present = _git("rev-parse", "--verify", "--quiet", f"{ref}:COLLAB.md")
             if present.returncode == 0:
                 raise _unreadable(ref, why)  # the tree has it; reading it failed
+            if present.returncode != 1:
+                raise _unreadable(ref, "cannot read the accepted commit's tree")
             if not table_absent_ok:
                 raise ClaimConflict(f"{AUTHORITY_TABLE_ABSENT} on {ref}: {why}")
             continue  # an accepted line with no table yet has nothing to overlap
