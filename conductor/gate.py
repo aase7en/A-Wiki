@@ -48,7 +48,7 @@ def entry_gate(repo_root: Path | None = None, topic: str = "",
             claims = live_claims(claims)
             collab_ok = not defects
             if defects:
-                unreadable.append(f"the checkout's claims table: {defects[0]}")
+                unreadable.append(defects[0])
     else:
         unreadable.append("the checkout has no COLLAB.md")
     if collab_ok:

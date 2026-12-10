@@ -115,7 +115,8 @@ def test_gate_names_why_the_claims_could_not_be_read(tmp_path, monkeypatch):
                                      + "a note typed inside the table\n\n| T-H | zcode | x | b/** | m |\n",
                                      encoding="utf-8")
     v = entry_gate(repo_root=repo, topic="another-idea", agent="codex")
-    assert v["unreadable"].startswith("the checkout's claims table: "), v
+    assert "the checkout's claims table" in v["unreadable"], v
+    assert v["unreadable"].count("the checkout's claims table") == 1, v
 
     (repo / "COLLAB.md").unlink()
     v = entry_gate(repo_root=repo, topic="fresh-idea", agent="codex")

@@ -11,10 +11,13 @@ Invariants (candidate, synthetic fixtures only — no live COLLAB is touched):
 """
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import unicodedata
 from pathlib import Path
 
@@ -1231,7 +1234,7 @@ def test_hook_counts_a_relative_path_from_the_working_directory_the_payload_repo
     workspace root with paths relative to it. The hook counted the path from
     the top level of that directory's repository instead. With `..` in it,
     the path landed outside the repository for the hook and inside a
-    published scope for the     tool, and the edit went through."""
+    published scope for the tool, and the edit went through."""
     inside = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=tmp_path,
                             capture_output=True, text=True)
     if inside.returncode == 0:
@@ -1440,3 +1443,50 @@ def test_hook_answers_a_payload_it_cannot_read_without_a_traceback(tmp_path, env
     assert "Traceback" not in r.stderr, (envelope, r.stderr)
     if isinstance(envelope, dict):
         assert "names no edit" in r.stderr, (envelope, r.stderr)
+
+
+# ------------------------------ round 13: a root spelled another way, and ~
+
+
+def _hook_module():
+    """The hook's own functions, imported for the question a subprocess
+    cannot be aimed at (the workspace spelled another way)."""
+    spec = importlib.util.spec_from_file_location("check_agent_claim_r13", HOOK)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_the_lexical_path_is_measured_however_the_workspace_is_spelled(tmp_path):
+    """`_spelled_relative_path` compared the workspace as spelled with
+    `relative_to`: a root named `/private/var/...` while the payload names
+    it `/var/...` (one directory on macOS) made it drop the lexical path,
+    and the file a reachability harness writes was answered for by its
+    resolved path only. The filesystem is asked about the prefix now, as
+    `_relative_in_another_case` asks it."""
+    module = _hook_module()
+    var_root = Path(tempfile.mkdtemp(prefix="r13-root-"))
+    try:
+        real_root = Path(os.path.realpath(str(var_root)))
+        if str(real_root) == str(var_root):
+            pytest.skip("the temporary directory has one spelling here")
+        landing = str(var_root / "scripts" / "lib" / "foo.py")
+        assert module._spelled_relative_path(landing, var_root) == "scripts/lib/foo.py"
+        assert module._spelled_relative_path(landing, real_root) == "scripts/lib/foo.py"
+    finally:
+        shutil.rmtree(var_root, ignore_errors=True)
+
+
+def test_a_root_level_name_that_begins_with_a_tilde_is_inside_a_claim_on_everything(tmp_path):
+    """The writer refuses a scope item that starts with `~` (it is an
+    absolute home path, not a name). A file of the repository may start
+    with it: `~x` at the root is inside a claim of `**`, and the stand-in
+    left the rule's refusal to read it as outside."""
+    module = _hook_module()
+    assert module._scope_covers("**", "~x") is True
+    assert module._scope_covers("**", "~user/x.py") is True
+
+    r = _run(tmp_path, HEAD + "| T-9 | other_agent | 2026-12-01 | ** | main |\n",
+             file_path="~x")
+    assert r.returncode == 2, r.stderr
+    assert "DURABLE CLAIM COLLISION" in r.stderr

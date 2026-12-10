@@ -356,12 +356,16 @@ def _stand_in(rel: str) -> str:
 
     A path that is absolute, or that leaves the workspace with `..`, is
     outside by its spelling: the rule refuses it as it is, and it matches
-    no scope.
+    no scope. A leading `~` is refused the same way by the rule, for a
+    scope item: a file of the repository may start with it, so the first
+    character is stood in for too.
     """
     stood = []
-    for part in rel.split("/"):
+    for index, part in enumerate(rel.split("/")):
         if part[-1:] in (".", " "):
             part = part[:-1] + _STAND_IN_CHARACTER
+        if index == 0 and part[:1] == "~":
+            part = _STAND_IN_CHARACTER + part[1:]
         stood.append(part.translate(_REFUSED_IN_A_NAME))
     return "/".join(stood)
 
@@ -402,12 +406,28 @@ def _spelled_relative_path(file_path: str, workspace_root: Path) -> str | None:
     behind a link to a directory outside the repository,
     `link/../scripts/lib/foo.py` is a path outside for the hook and
     `scripts/lib/foo.py` for such a harness.
+
+    The workspace may be spelled another way than the path is
+    (`/var` and `/private/var` are one directory on macOS): `relative_to`
+    then fails on two spellings of one place, and the two spellings need
+    not have the same number of parts. The filesystem is asked which cut of
+    the path is the workspace, from the longest to the shortest, and the
+    path is inside when one cut is: what is left is relative to it.
     """
+    spelled = Path(os.path.normpath(str(file_path)))
+    root = Path(os.path.normpath(str(workspace_root)))
     try:
-        return Path(os.path.normpath(str(file_path))).relative_to(
-            Path(os.path.normpath(str(workspace_root)))).as_posix()
+        return spelled.relative_to(root).as_posix()
     except ValueError:
-        return None
+        pass
+    parts = spelled.parts
+    for cut in range(len(parts) - 1, 0, -1):
+        try:
+            if os.path.samefile(Path(*parts[:cut]), root):
+                return "/".join(parts[cut:])
+        except OSError:
+            continue
+    return None
 
 
 def _durable_collision(file_path: str, agent: str, workspace_root: Path,
