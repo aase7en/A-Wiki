@@ -398,7 +398,7 @@ def _scope_covers(scope: str, rel: str, root: Path | None = None) -> bool:
 
 
 def _spelled_relative_path(file_path: str, workspace_root: Path) -> str | None:
-    """The path a harness that resolves lexically would write, relative to
+    """The path a harness that removes `..` lexically would write, relative to
     the workspace, or None when that is outside the workspace.
 
     The hook evaluates a path as the filesystem resolves it, symbolic links
@@ -443,12 +443,14 @@ def _durable_collision(file_path: str, agent: str, workspace_root: Path,
     could and let the edit through, on a scope the claim may own. It asks
     the writer's own question now (`conductor.bridge._scope_problem`), with
     the workspace for the repository, so the two cannot disagree. The
-    answer is asked for once and returned with the claim.
+    claims are asked in turn, and the first that covers one of the
+    spellings of the path, or whose scope cannot be checked, is returned
+    with the reason.
 
     ``spelled`` is the same path with `..` and `.` removed lexically and
     symbolic links left in place (`_spelled_relative_path`): the file a
-    harness that resolves lexically writes. When it differs from the path
-    the hook resolved, both are answered for.
+    harness that removes `..` lexically writes. When it differs from the
+    path the hook resolved, both are answered for.
     """
     from conductor.bridge import _scope_problem
 

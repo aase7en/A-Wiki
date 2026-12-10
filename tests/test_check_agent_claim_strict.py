@@ -1461,9 +1461,9 @@ def test_the_lexical_path_is_measured_however_the_workspace_is_spelled(tmp_path)
     """`_spelled_relative_path` compared the workspace as spelled with
     `relative_to`: a root named `/private/var/...` while the payload names
     it `/var/...` (one directory on macOS) made it drop the lexical path,
-    and the file a reachability harness writes was answered for by its
-    resolved path only. The filesystem is asked about the prefix now, as
-    `_relative_in_another_case` asks it."""
+    and the file a harness that removes `..` lexically writes was answered
+    for by its resolved path only. The filesystem is asked about the prefix
+    now, as `_relative_in_another_case` asks it."""
     module = _hook_module()
     var_root = Path(tempfile.mkdtemp(prefix="r13-root-"))
     try:
