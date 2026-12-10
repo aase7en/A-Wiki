@@ -2,6 +2,7 @@
 
 GO/NO-GO before an agent starts a topic:
    1. claims readable, in the checkout and on the accepted line? -> collab_read
+      (and `unreadable` says what could not be read, and why)
    2. topic conflicts a live claim/branch?     -> no_conflict (+ conflicts[])
    3. a claim row is suggested for the agent   -> claim_row (best-effort)
 """
@@ -29,6 +30,7 @@ def entry_gate(repo_root: Path | None = None, topic: str = "",
     # live conflict. The table is read ONCE: the claims and the verdict on
     # the table's shape are taken from the same bytes.
     collab_ok = True
+    unreadable: list[str] = []  # why the claims could not be read, each cause
     claims: list[dict] = []
     if collab.is_file():
         try:
@@ -39,11 +41,16 @@ def entry_gate(repo_root: Path | None = None, topic: str = "",
             # table is a claim this gate cannot afford to ignore: passing the
             # topic would send an agent onto a scope that is taken (K15).
             defects = claims_table_defects(text, "the checkout's claims table")
-        except (ClaimLookupError, OSError, UnicodeError):
+        except (ClaimLookupError, OSError, UnicodeError) as exc:
             collab_ok = False
+            unreadable.append(f"the checkout's claims table: {exc}")
         else:
             claims = live_claims(claims)
             collab_ok = not defects
+            if defects:
+                unreadable.append(f"the checkout's claims table: {defects[0]}")
+    else:
+        unreadable.append("the checkout has no COLLAB.md")
     if collab_ok:
         # The accepted line, by the reader of the writer and of the hook: a
         # claim is effective once it is committed there, so a published
@@ -53,12 +60,15 @@ def entry_gate(repo_root: Path | None = None, topic: str = "",
         # alone, and an agent was sent to start work in which every claim
         # would be refused and every edit denied. A repository with no
         # accepted line, and a directory that is no repository, carry
-        # nothing published: that is not an error.
+        # nothing published: that is not an error. Only what a read can fail
+        # with is caught: a programming error in the reader is not a table
+        # that cannot be read, and is not hidden behind a NO-GO.
         try:
             from .bridge import _authority_claims
             claims += _authority_claims(root, table_absent_ok=True)
-        except Exception:
+        except (OSError, UnicodeError, RuntimeError) as exc:
             collab_ok = False
+            unreadable.append(f"the accepted line: {exc}")
     branches = list_branches(root)
 
     topic_slug = _slug(topic)
@@ -84,4 +94,5 @@ def entry_gate(repo_root: Path | None = None, topic: str = "",
     claim_row = (f"| {topic_slug or 'task'} | {agent} | today | <scope> | "
                  f"<branch> |")
     return {"verdict": verdict, "checks": checks, "conflicts": conflicts,
-            "claim_row": claim_row, "topic": topic, "agent": agent}
+            "claim_row": claim_row, "topic": topic, "agent": agent,
+            "unreadable": "; ".join(unreadable)}

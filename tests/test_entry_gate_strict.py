@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from conductor.gate import entry_gate
 
 HEAD = "# C\n\n| Chunk/WO | Agent | Claimed | Scope | Branch / PR |\n|---|---|---|---|---|\n"
@@ -92,3 +94,43 @@ def test_gate_counts_a_claim_published_on_the_accepted_line(tmp_path):
     assert any("fresh-idea" in conflict for conflict in v["conflicts"]), v
     v = entry_gate(repo_root=repo, topic="another-idea", agent="codex")
     assert v["verdict"] == "GO", v
+
+
+def test_gate_names_why_the_claims_could_not_be_read(tmp_path, monkeypatch):
+    """A NO-GO says what was wrong. The verdict had one flag for a table
+    that cannot be read, and it pointed at the checkout's own table: an
+    accepted line that could not be evaluated showed as that, and so did a
+    programming error in the reader, which was caught with everything else.
+    The cause is carried in the result now, and only what a read can fail
+    with is caught."""
+    repo = _repository(tmp_path, "<<<<<<< HEAD\n| T-A | zcode | 2026-12-02 | b/** | main |\n")
+    v = entry_gate(repo_root=repo, topic="fresh-idea", agent="codex")
+    assert v["verdict"] == "NO-GO", v
+    assert v["unreadable"].startswith("the accepted line: CLAIM_TABLE_UNAVAILABLE on "), v
+
+    (repo / "COLLAB.md").write_text(HEAD + "| other | y | z |\n", encoding="utf-8")
+    v = entry_gate(repo_root=repo, topic="fresh-idea", agent="codex")
+    assert v["unreadable"].startswith("the checkout's claims table: CLAIM_TABLE_MALFORMED"), v
+    (repo / "COLLAB.md").write_text(HEAD + "| fresh-idea | zcode | 2026-12-02 | b/** | main |\n"
+                                     + "a note typed inside the table\n\n| T-H | zcode | x | b/** | m |\n",
+                                     encoding="utf-8")
+    v = entry_gate(repo_root=repo, topic="another-idea", agent="codex")
+    assert v["unreadable"].startswith("the checkout's claims table: "), v
+
+    (repo / "COLLAB.md").unlink()
+    v = entry_gate(repo_root=repo, topic="fresh-idea", agent="codex")
+    # Both causes: the checkout holds no table, and the accepted line of
+    # this fixture is damaged.
+    assert v["unreadable"].startswith("the checkout has no COLLAB.md; the accepted line: "), v
+
+    # A programming error is not a table that cannot be read, and is not
+    # hidden behind a NO-GO.
+    from conductor import bridge
+
+    def broken(*_args, **_kwargs):
+        raise TypeError("programming error")
+
+    monkeypatch.setattr(bridge, "_authority_claims", broken)
+    (repo / "COLLAB.md").write_text(HEAD, encoding="utf-8")
+    with pytest.raises(TypeError, match="programming error"):
+        entry_gate(repo_root=repo, topic="fresh-idea", agent="codex")

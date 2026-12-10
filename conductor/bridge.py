@@ -223,11 +223,11 @@ def _validate_claim_scope(scope: str, *, allow_placeholder: bool = False) -> str
         if "," in item:
             raise ClaimConflict(
                 f"scope item contains comma (reader splits on comma): {item!r}")
-        if any(mark in item for mark in "`'\""):
-            # A scope cell is a path as the repository spells it. Wrapped in
-            # backticks, as Markdown shows one, or in quotes, it would be
-            # published as written and match no file: a claim that protects
-            # nothing, beside which a claim on the files it means is granted.
+        if _not_a_path(item):
+            # A scope cell is a path as the repository spells it. Written as
+            # Markdown shows one, it would be published as written and match
+            # no file: a claim that protects nothing, beside which a claim on
+            # the files it means is granted.
             raise ClaimConflict(
                 f"a scope item is a path, not Markdown and not a quoted string: {item!r}")
         normalized = item.replace("\\", "/")
@@ -339,6 +339,28 @@ def _cells(line: str) -> list[str]:
     return _split_row(line.strip())
 
 
+#: Characters a name is not compared through: Markdown and HTML write them
+#: around a path, and the hook reads them in a name a file can still carry.
+_REFUSED_MARKS = "`'\"<>"
+
+
+def _not_a_path(item: str) -> bool:
+    """Whether a scope item is written as Markdown or HTML rather than as
+    the path it means: in backticks, in quotes, in angle brackets, or
+    wrapped in the underscores of emphasis.
+
+    Published as written, such an item matches no file: the claim protects
+    nothing, and a claim on the files it means is granted beside it. What
+    is left, an item that is a misspelt path, cannot be told from a
+    directory that does not exist yet. The wrapper of underscores is asked
+    of scope items only: a path may begin and end with an underscore and be
+    a file like any other.
+    """
+    if any(mark in item for mark in _REFUSED_MARKS):
+        return True
+    return len(item) > 2 and item[0] == "_" and item[-1] == "_"
+
+
 def _link_on_the_way(root: Path, spelled: str) -> str | None:
     """The first symbolic link that a scope item passes through under
     ``root``, or None.
@@ -366,7 +388,7 @@ def _link_on_the_way(root: Path, spelled: str) -> str | None:
 
 def _scope_reason(item: str, root: Path | None = None) -> str:
     """Why one scope item cannot be compared with a path."""
-    if any(mark in item for mark in "`'\""):
+    if _not_a_path(item):
         return "a scope item is a path, not Markdown and not a quoted string"
     link = _link_on_the_way(root, item) if root is not None else None
     if link is not None:
@@ -376,7 +398,7 @@ def _scope_reason(item: str, root: Path | None = None) -> str:
 
 def _scope_pattern(item: str, root: Path | None = None) -> str | None:
     """Slash, case and Unicode-normalized fnmatch pattern for one scope
-    item; None = unsafe/unknown.
+    item or one path; None = unsafe/unknown.
 
     A name can be typed composed or decomposed (`café` as one character or
     as two) and both name one file on macOS. Compared as typed, the two were
@@ -384,16 +406,23 @@ def _scope_pattern(item: str, root: Path | None = None) -> str | None:
     the same files under the other was granted. The item is unified to its
     composed form first, here and wherever this rule is read.
 
-    With ``root`` the item is walked on disk: one that passes through a
-    symbolic link of the repository cannot be compared
-    (`_link_on_the_way`), and neither can one written as Markdown or in
-    quotes: it would match no file.
+    The case is taken as the filesystem takes it: `STRASSE` and `Straße`
+    are one name to macOS, and were two to a lower case.
+
+    A name is refused, for a scope item as for a path, when it carries a
+    colon or a control character, or when one of its parts ends with a dot
+    or a space: such an item matches no file, and the writer refuses to
+    publish it. The hook meets those in the name of a file, and compares
+    that path through a stand-in (`scripts/hooks/check_agent_claim.py::
+    _stand_in`). The characters Markdown and HTML write around a path are
+    refused for a scope item by `_not_a_path`, which the writer asks first;
+    a file can carry them, and its path is compared as written. With
+    ``root`` a scope item is walked on disk: one that passes through a
+    symbolic link of the repository cannot be compared (`_link_on_the_way`).
     """
     spelled = unicodedata.normalize("NFC", item.strip()).replace("\\", "/")
-    pat = spelled.lower()
+    pat = spelled.casefold()
     if not pat or pat[0] in "/~" or re.match(r"^[a-z]:", pat):
-        return None
-    if any(mark in pat for mark in "`'\""):
         return None
     if ":" in pat or any(ord(ch) < 32 or ord(ch) == 127 for ch in pat):
         return None
@@ -463,7 +492,7 @@ def _scope_problem(scope: str, root: Path | None = None) -> str | None:
     if not items:
         return "the claim has no scope"
     for item in items:
-        if _scope_pattern(item, root) is None:
+        if _not_a_path(item) or _scope_pattern(item, root) is None:
             return (f"the scope {item!r} cannot be compared with a path: "
                     f"{_scope_reason(item, root)}")
     return None

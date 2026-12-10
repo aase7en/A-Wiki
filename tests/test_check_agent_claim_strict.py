@@ -175,6 +175,30 @@ def test_hook_rejects_stale_checkout_view_of_a_published_claim(tmp_path):
     assert "DURABLE CLAIM COLLISION" in r.stderr and "other_agent" in r.stderr
 
 
+def _hook_env(tmp_path: Path, extra_env: dict | None = None) -> dict:
+    """The environment of one run of the hook script: no bypass, the caller
+    named `tester`, and a claims store of this test's own."""
+    env = dict(os.environ)
+    env.pop("HOOK_SKIP", None)
+    env.pop("AWIKI_CLAIM_GATE", None)
+    env.pop("AWIKI_DURABLE_CLAIMS_FILE", None)
+    env["AWIKI_AGENT"] = "tester"
+    env["AWIKI_CLAIMS_STORE"] = str(tmp_path / "claims.json")
+    env.update(extra_env or {})
+    return env
+
+
+def _hook_run(payload: str, repo: Path, tmp_path: Path,
+              process_cwd: str | None = None,
+              extra_env: dict | None = None) -> subprocess.CompletedProcess:
+    """Run the real hook script once, on one payload as a harness hands it
+    over."""
+    return subprocess.run(
+        [sys.executable, str(HOOK)], input=payload,
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        env=_hook_env(tmp_path, extra_env), cwd=process_cwd or str(repo), timeout=30)
+
+
 def _hook_in(repo: Path, tmp_path: Path, extra_env: dict | None = None,
              file_path: str = "scripts/lib/foo.py",
              payload_cwd: str | None = None,
@@ -187,20 +211,16 @@ def _hook_in(repo: Path, tmp_path: Path, extra_env: dict | None = None,
     differs (a harness may start a hook from anywhere). `tool_name` and
     `tool_input` replace the Edit payload when a gated tool names its file
     differently."""
-    env = dict(os.environ)
-    env.pop("HOOK_SKIP", None)
-    env.pop("AWIKI_CLAIM_GATE", None)
-    env.pop("AWIKI_DURABLE_CLAIMS_FILE", None)
-    env["AWIKI_AGENT"] = "tester"
-    env["AWIKI_CLAIMS_STORE"] = str(tmp_path / "claims.json")
-    env.update(extra_env or {})
     payload = {"tool_name": tool_name,
                "tool_input": tool_input if tool_input is not None else {"file_path": file_path},
                "cwd": payload_cwd or str(repo)}
-    return subprocess.run(
-        [sys.executable, str(HOOK)], input=json.dumps(payload),
-        capture_output=True, text=True, encoding="utf-8", errors="replace",
-        env=env, cwd=process_cwd or str(repo), timeout=30)
+    return _hook_run(json.dumps(payload), repo, tmp_path, process_cwd, extra_env)
+
+
+def _raw_hook(repo: Path, tmp_path: Path, payload: str) -> subprocess.CompletedProcess:
+    """Run the real hook script on a payload as given, not one `_hook_in`
+    builds: what a harness sends when what it sends is not an envelope."""
+    return _hook_run(payload, repo, tmp_path)
 
 
 def _repo_on_main(path: Path, with_uncommitted_collab: bool) -> None:
@@ -1087,6 +1107,7 @@ def test_hook_measures_a_relative_path_from_a_directory_that_is_no_repository(tm
     "scripts/../scripts/lib/**", "", "/abs/**", "scripts/lib/**:x",
     "`scripts/lib/**`",    # written as Markdown
     "link/**",             # through a symbolic link in the repository
+    "_scripts/**_",        # wrapped in the underscores of Markdown emphasis
 ])
 def test_hook_denies_beside_a_live_claim_whose_scope_cannot_be_checked(tmp_path, scope):
     """The hook and the writer disagreed on a live claim whose scope is
@@ -1119,7 +1140,7 @@ def test_hook_denies_beside_a_live_claim_whose_scope_cannot_be_checked(tmp_path,
         # The files under the link's own spelling are inside the claim too.
         through = _hook_in(repo, tmp_path, file_path="link/foo.py")
         assert through.returncode == 2, through.stderr
-    elif "`" in scope:
+    elif "`" in scope or scope.startswith("_"):
         assert "not Markdown" in r.stderr, r.stderr
         # The files the scope meant: denied, since the claim cannot be read.
         meant = _hook_in(repo, tmp_path, file_path="scripts/lib/foo.py")
@@ -1210,7 +1231,11 @@ def test_hook_counts_a_relative_path_from_the_working_directory_the_payload_repo
     workspace root with paths relative to it. The hook counted the path from
     the top level of that directory's repository instead. With `..` in it,
     the path landed outside the repository for the hook and inside a
-    published scope for the tool, and the edit went through."""
+    published scope for the     tool, and the edit went through."""
+    inside = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=tmp_path,
+                            capture_output=True, text=True)
+    if inside.returncode == 0:
+        pytest.skip("the temporary directory lies inside a repository")
     repo = tmp_path / "main"
     _repo_with_published_row(repo)
     (repo / "work").mkdir()
@@ -1219,13 +1244,15 @@ def test_hook_counts_a_relative_path_from_the_working_directory_the_payload_repo
                  payload_cwd=str(repo / "work"))
     assert r.returncode == 2, r.stderr
     assert "DURABLE CLAIM COLLISION" in r.stderr and "other_agent" in r.stderr, r.stderr
-    # From the top level the same spelling leaves the repository, for a
+    # From inside the published scope, a path without `..`. Counted from
+    # the top level of the repository it would be `lib/foo.py`, outside the
+    # scope, and allowed.
+    r = _hook_in(repo, tmp_path, file_path="lib/foo.py", payload_cwd=str(repo / "scripts"))
+    assert r.returncode == 2, r.stderr
+    assert "DURABLE CLAIM COLLISION" in r.stderr and "other_agent" in r.stderr, r.stderr
+    # From the top level the first spelling leaves the repository, for a
     # place no claim holds.
-    r = _hook_in(repo, tmp_path, file_path="../notes/x.md")
-    assert r.returncode == 0, r.stderr
-    assert "COLLISION" not in r.stderr, r.stderr
-    # From the subdirectory a path without `..` lands in the subdirectory.
-    r = _hook_in(repo, tmp_path, file_path="notes/x.md", payload_cwd=str(repo / "work"))
+    r = _hook_in(repo, tmp_path, file_path="../scripts/lib/foo.py")
     assert r.returncode == 0, r.stderr
     assert "COLLISION" not in r.stderr, r.stderr
 
@@ -1301,3 +1328,115 @@ def test_hook_governs_a_nested_repository_by_the_worktree_reported(tmp_path):
     r = _hook_in(nested, tmp_path, file_path="x.py", payload_cwd=str(nested))
     assert r.returncode == 0, r.stderr
     assert "COLLISION" not in r.stderr, r.stderr
+
+
+# ------------------------------------------- review round 11 (#102 A1, 5f726acdc)
+
+_REFUSED_NAMES = [
+    "scripts/lib/new:file.py",
+    "scripts/lib/new'file.py",
+    'scripts/lib/new"file.py',
+    "scripts/lib/new`file.py",
+    "scripts/lib/sub./x.py",
+    "scripts/lib/sub /x.py",
+]
+
+
+@pytest.mark.parametrize("name", _REFUSED_NAMES)
+def test_hook_covers_a_file_whose_name_the_scope_rule_refuses(tmp_path, name):
+    """The scope rule refuses a name with a colon, a control character, or
+    a part that ends with a dot or a space, and the writer refuses such a
+    scope. Such a name can be created on macOS. The hook read the refusal
+    as "no scope covers this path", and the edit was allowed inside a
+    published claim: a file was written into the claimed directory
+    (security, P2, a regression of this PR; the hook used to deny by the
+    spelling of the directory). The rule refuses the name, not the place.
+    The path is compared through a stand-in for those characters. A name
+    with a quote in it is compared as written."""
+    repo = tmp_path / "main"
+    _repo_with_published_row(repo)
+
+    r = _hook_in(repo, tmp_path, file_path=name)
+    assert r.returncode == 2, (name, r.stderr)
+    assert "DURABLE CLAIM COLLISION" in r.stderr, r.stderr
+    # A file of the same name outside every claim is allowed.
+    r = _hook_in(repo, tmp_path, file_path="docs/" + name.split("/", 2)[2])
+    assert r.returncode == 0, (name, r.stderr)
+    assert "COLLISION" not in r.stderr, r.stderr
+
+
+def test_hook_denies_the_path_a_lexically_resolving_harness_writes(tmp_path):
+    """The hook evaluates a path as the filesystem resolves it, symbolic
+    links included. A harness that removes `..` lexically writes another
+    file: behind a link to a directory outside the repository,
+    `link/../scripts/lib/foo.py` is a path outside the repository for the
+    hook, and `scripts/lib/foo.py` for that harness (security, P2; already
+    so before this PR). Both paths are answered for."""
+    inside = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=tmp_path,
+                            capture_output=True, text=True)
+    if inside.returncode == 0:
+        pytest.skip("the temporary directory lies inside a repository")
+    repo = tmp_path / "main"
+    _repo_with_published_row(repo)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (repo / "link").symlink_to(outside, target_is_directory=True)
+
+    r = _hook_in(repo, tmp_path, file_path="link/../scripts/lib/foo.py")
+    assert r.returncode == 2, r.stderr
+    assert "DURABLE CLAIM COLLISION" in r.stderr, r.stderr
+    # Behind the same link, a place no claim holds.
+    r = _hook_in(repo, tmp_path, file_path="link/../docs/x.md")
+    assert r.returncode == 0, r.stderr
+    assert "COLLISION" not in r.stderr, r.stderr
+
+
+@pytest.mark.parametrize("spelled, other", [
+    ("Stra\u00dfe", "STRASSE"),
+    ("\u017ftra\u00dfe", "strasse"),
+    ("\ufb01le", "FILE"),
+])
+def test_hook_covers_a_path_in_the_case_the_filesystem_takes_it(tmp_path, spelled, other):
+    """The filesystem of macOS does not distinguish `STRASSE` from
+    `Straße`. The rule compared the two sides in lower case, which keeps
+    them apart, so a path in the other spelling matched no scope and the
+    edit landed in the claimed directory (security, P3). The case of the
+    filesystem is taken now, by the writer's rule."""
+    for scope_form, path_form in ((spelled, other), (other, spelled)):
+        repo = tmp_path / ("main" if scope_form == spelled else "other")
+        repo.mkdir()
+        _git(repo, "init", "-b", "main")
+        (repo / "COLLAB.md").write_text(
+            HEAD + f"| TASK-58 | other_agent | 2026-09-27 | docs/{scope_form}/** | main |\n",
+            encoding="utf-8")
+        _git(repo, "add", "COLLAB.md")
+        _git(repo, "commit", "-qm", "publish")
+
+        r = _hook_in(repo, tmp_path, file_path=f"docs/{path_form}/x.md")
+        assert r.returncode == 2, (scope_form, r.stderr)
+        assert "DURABLE CLAIM COLLISION" in r.stderr, r.stderr
+
+
+@pytest.mark.parametrize("envelope", [
+    [], 7, "an edit",
+    {"tool_name": ["Edit"], "tool_input": {"file_path": "scripts/lib/foo.py"}},
+    {"tool_name": "Edit", "tool_input": ["scripts/lib/foo.py"]},
+    {"tool_name": "Edit", "tool_input": "scripts/lib/foo.py"},
+    {"tool_name": "Edit", "tool_input": {"file_path": ["scripts/lib/foo.py"]}},
+])
+def test_hook_answers_a_payload_it_cannot_read_without_a_traceback(tmp_path, envelope):
+    """A payload names no edit this hook can read when it is not an object,
+    or when `tool_name` or `tool_input` is not what a harness sends. The
+    hook raised out of itself on each of them: exit 1 and a traceback,
+    which is neither the code that allows an edit nor the code that denies
+    one, while a payload that is not JSON answered 0. Both answer 0 now,
+    and the hook says that it read no edit. No well-formed payload lets an
+    edit through by this: a harness builds the envelope."""
+    repo = tmp_path / "main"
+    _repo_with_published_row(repo)
+
+    r = _raw_hook(repo, tmp_path, json.dumps(envelope))
+    assert r.returncode == 0, (envelope, r.stderr)
+    assert "Traceback" not in r.stderr, (envelope, r.stderr)
+    if isinstance(envelope, dict):
+        assert "names no edit" in r.stderr, (envelope, r.stderr)

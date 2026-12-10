@@ -347,14 +347,21 @@ def _scope_items(raw: str) -> list[str]:
 
 #: Environment variables that move a Git command to another repository, make
 #: it read this one through another object store, or change which repository
-#: is found from a directory that is not one. Every git process of this
-#: package must describe the repository at the given root and nothing else,
-#: so a child git process inherits none of them. Three of them were shown to
-#: move the authority read when inherited (GIT_DIR, GIT_COMMON_DIR,
+#: is found from a directory that is not one. Every git process that reads
+#: the claims must describe the repository at the given root and nothing
+#: else, so a child git process inherits none of them. Three of them were
+#: shown to move the authority read when inherited (GIT_DIR, GIT_COMMON_DIR,
 #: GIT_OBJECT_DIRECTORY; S1o, K9), and GIT_DIR moved the branch checks of
 #: the writer (K21), the branch list of the entry gate, the generation of a
 #: claim and the place of the writer's lock (K26). The others are removed on
 #: the same principle: no value was found that makes them matter.
+#: The readers are the writer, the entry gate, the canonical reader and the
+#: hook, and this is the environment of their git processes. Three other
+#: git processes of the package are not theirs and keep the caller's
+#: environment: `agent_claims._canonical_repo_root`, which only decides
+#: where the TTL cache file lives, and two of the review pipeline
+#: (`conductor/pipeline.py`, `conductor/review_bridge.py`), which read no
+#: claim.
 GIT_REDIRECTS = frozenset({
     "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
     "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE",
@@ -364,7 +371,8 @@ GIT_REDIRECTS = frozenset({
 
 
 def git_environment() -> dict:
-    """The child-process environment of every git process of this package."""
+    """The child-process environment of every git process that reads the
+    claims."""
     env = {key: value for key, value in os.environ.items() if key not in GIT_REDIRECTS}
     # A replace ref makes git serve another object in place of a committed
     # one. What is committed is what is read.

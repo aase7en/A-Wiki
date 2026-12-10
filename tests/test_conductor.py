@@ -2789,13 +2789,21 @@ class TestSharedWorktreeScenarios:
         assert "T-B" not in (lone / "COLLAB.md").read_text(encoding="utf-8")
 
         fresh = self._repo_with_committed_table(tmp_path / "fresh", self.HEAD)
-        for scope in ("`scripts/**`", "scripts/`x`.py", "'scripts/**'", '"scripts/**"'):
+        for scope in ("`scripts/**`", "scripts/`x`.py", "'scripts/**'", '"scripts/**"',
+                      "_scripts/**_", "<code>scripts/**</code>"):
             # Refused before anything is read, in the words of the rule. The
             # scope fence refuses such a scope again, in its own words.
             with pytest.raises(ClaimConflict,
                                match="^a scope item is a path, not Markdown and not a quoted string: "):
                 self._claim(fresh, topic="T-B", agent="zcode", scope=scope)
         assert "T-B" not in (fresh / "COLLAB.md").read_text(encoding="utf-8")
+        # The same for a row typed by hand under a wrapper of underscores:
+        # the writer's rule refuses it beside a live claim, as the hook does.
+        wrapped = self._repo_with_committed_table(
+            tmp_path / "wrapped", self.HEAD + "| T-A | zcode | 2026-12-02 | _scripts/**_ | main |\n")
+        with pytest.raises(ClaimConflict, match="not Markdown.*cannot prove disjoint"):
+            self._claim(wrapped, topic="T-B", agent="other_agent", scope="docs/**")
+        assert "T-B" not in (wrapped / "COLLAB.md").read_text(encoding="utf-8")
 
     def test_k24_a_scope_that_passes_through_a_symbolic_link_is_not_a_claim(self, tmp_path):
         """A directory of this repository is often named through a symbolic
@@ -2897,5 +2905,31 @@ class TestSharedWorktreeScenarios:
         with bridge._claim_write_lock(lone):
             assert (lone / ".git" / "awiki-claim-writer.lock").exists()
         assert not (elsewhere / ".git" / "awiki-claim-writer.lock").exists()
-        # One environment for every git process of the package, defined once.
+        # One environment for every git process that reads the claims,
+        # defined once.
         assert bridge._authority_git_env is state.git_environment
+
+    @pytest.mark.parametrize("spelled, other", [
+        ("Stra\u00dfe", "STRASSE"),
+        ("\u017ftra\u00dfe", "strasse"),
+        ("\ufb01le", "FILE"),
+    ])
+    def test_k27_the_case_of_a_path_is_taken_as_the_filesystem_takes_it(
+            self, tmp_path, spelled, other):
+        """The filesystem of macOS does not distinguish `STRASSE` from
+        `Straße`. The writer's rule compared a scope with a path in lower
+        case, which keeps the two apart, so beside a live claim on one
+        spelling of a directory a claim on the same files under the other
+        was granted, and the hook matched no scope for it. The case is
+        taken as the filesystem takes it now, in one place for the writer
+        and the hook."""
+        from conductor.bridge import ClaimConflict, _scope_pattern
+        assert _scope_pattern(f"docs/{spelled}/x.md") == _scope_pattern(f"docs/{other}/x.md")
+        for live, asked, name in ((spelled, other, "live-spelled"),
+                                  (other, spelled, "live-other")):
+            lone = self._repo_with_committed_table(
+                tmp_path / name,
+                self.HEAD + f"| T-A | zcode | 2026-12-02 | docs/{live}/** | main |\n")
+            with pytest.raises(ClaimConflict, match="scope overlaps live claim 'T-A'"):
+                self._claim(lone, topic="T-B", agent="other_agent", scope=f"docs/{asked}/**")
+            assert "T-B" not in (lone / "COLLAB.md").read_text(encoding="utf-8")
