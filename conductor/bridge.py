@@ -412,9 +412,10 @@ def _scope_pattern(item: str, root: Path | None = None) -> str | None:
     A name is refused, for a scope item as for a path, when it carries a
     colon or a control character, or when one of its parts ends with a dot
     or a space: such an item matches no file, and the writer refuses to
-    publish it. The hook meets those in the name of a file, and compares
-    that path through a stand-in (`scripts/hooks/check_agent_claim.py::
-    _stand_in`). The characters Markdown and HTML write around a path are
+    publish it. The hook meets those in the name of a file, and matches
+    that name against the scopes as it is: a claim on such a file can only
+    be published as a glob (`x[.]`, `x[ ]`, `[~]x`). The characters
+    Markdown and HTML write around a path are
     refused for a scope item by `_not_a_path`, which the writer asks first;
     a file can carry them, and its path is compared as written. With
     ``root`` a scope item is walked on disk: one that passes through a

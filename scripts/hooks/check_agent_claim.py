@@ -28,6 +28,7 @@ import json
 import os
 import subprocess
 import sys
+import unicodedata
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -330,71 +331,44 @@ def _relative_path(file_path: str, workspace_root: Path | str | None = None) -> 
     return raw[2:] if raw.startswith("./") else raw
 
 
-#: What a character the scope rule refuses in a name is replaced by in a
-#: stand-in name: a private character of Unicode, one the rule accepts and
-#: no file of this repository carries.
-_STAND_IN_CHARACTER = "\ue000"
-_REFUSED_IN_A_NAME = {ord(":"): _STAND_IN_CHARACTER}
-_REFUSED_IN_A_NAME.update({number: _STAND_IN_CHARACTER for number in range(32)})
-_REFUSED_IN_A_NAME[127] = _STAND_IN_CHARACTER
-
-
-def _stand_in(rel: str) -> str:
-    """The same path with every character the scope rule refuses in a name
-    replaced by one it accepts.
-
-    The rule refuses a colon, a control character, and a part that ends
-    with a dot or a space (`conductor.bridge._scope_pattern`). Such a name
-    can be created on macOS. Compared with nothing, an edit to
-    `scripts/lib/new:file.py` was allowed inside a published claim on
-    `scripts/lib/**`: the writer refuses a scope of that spelling, so the
-    name matched no scope, and the file was written into the claimed
-    directory. The rule refuses the name, not the place. The file is where
-    its directory is, so the path is compared through the stand-in, each
-    refused character in its own place: `sub./x.py` stays a file of `sub.`,
-    not of `sub`, where the filesystem keeps the two apart.
-
-    A path that is absolute, or that leaves the workspace with `..`, is
-    outside by its spelling: the rule refuses it as it is, and it matches
-    no scope. A leading `~` is refused the same way by the rule, for a
-    scope item: a file of the repository may start with it, so the first
-    character is stood in for too.
-    """
-    stood = []
-    for index, part in enumerate(rel.split("/")):
-        if part[-1:] in (".", " "):
-            part = part[:-1] + _STAND_IN_CHARACTER
-        if index == 0 and part[:1] == "~":
-            part = _STAND_IN_CHARACTER + part[1:]
-        stood.append(part.translate(_REFUSED_IN_A_NAME))
-    return "/".join(stood)
-
-
 def _scope_covers(scope: str, rel: str, root: Path | None = None) -> bool:
     """Whether the scopes of one claim cover a path, by the writer's own
     rule.
 
     The writer compares a scope with a path in one case and in one Unicode
-    form on both sides (conductor.bridge._scope_pattern and _may_overlap).
-    The hook compared them as spelled, so a scope published as `Scripts/**`
-    covered nothing here, and the edit the writer refuses to grant was
-    allowed through. A scope that cannot be checked covers nothing here;
-    `_scope_problem` names it, and the caller refuses the edit on it. A
-    path whose name the rule refuses is compared through a stand-in
-    (`_stand_in`). The path arrives resolved; the scope items are asked
-    about the repository (`root`) as the writer asks.
+    form on both sides (conductor.bridge._scope_pattern). The hook compared
+    them as spelled, so a scope published as `Scripts/**` covered nothing
+    here, and the edit the writer refuses to grant was allowed through. A
+    scope that cannot be checked covers nothing here; `_scope_problem`
+    names it, and the caller refuses the edit on it.
+
+    The path is a name, not a pattern: it is matched against each scope
+    with `fnmatchcase` in that one case and Unicode form. A name the rule
+    refuses (a colon, a control character, a part ending with a dot or a
+    space, a leading `~`) is still a file, and a claim on it can only be
+    published as a glob (`x[.]`, `x[ ]`, `[~]x`); matching the name as it
+    is finds that glob. A scope ending `/**` covers the directory itself
+    too, as the writer's overlap rule reads it. The path arrives resolved;
+    the scope items are asked about the repository (`root`) as the writer
+    asks.
     """
-    from conductor.bridge import _may_overlap, _scope_pattern
+    from fnmatch import fnmatchcase
+
+    from conductor.bridge import _scope_pattern
     from conductor.state import _scope_items
 
-    path = _scope_pattern(rel)
-    if path is None:
-        path = _scope_pattern(_stand_in(rel))
-    if path is None:
+    literal = unicodedata.normalize("NFC", rel).casefold()
+    if not literal or literal == ".":
         return False
-    return any(_may_overlap(path, pattern)
-               for pattern in (_scope_pattern(item, root) for item in _scope_items(scope))
-               if pattern is not None)
+    for item in _scope_items(scope):
+        pattern = _scope_pattern(item, root)
+        if pattern is None:
+            continue
+        if fnmatchcase(literal, pattern):
+            return True
+        if pattern.endswith("/**") and fnmatchcase(literal, pattern[:-3]):
+            return True
+    return False
 
 
 def _spelled_relative_path(file_path: str, workspace_root: Path) -> str | None:
@@ -533,6 +507,13 @@ def main() -> int:
         landing = _landing_path(file_path, _reported_directory(data))
         workspace_root = _workspace_for(landing, reported, reported_is_repository)
         relative_path = _relative_path(landing, workspace_root)
+        # The same edit with `..` removed lexically can be a file of another
+        # repository: with `A/link` pointing at `B/sub`,
+        # `link/../scripts/lib/foo.py` resolves into B and is written into A.
+        # That landing is answered for in A, whose claims govern it.
+        lexical = os.path.normpath(landing)
+        lexical_root = _workspace_for(
+            lexical, reported, reported_is_repository)
     except Exception as exc:
         # A path this hook cannot evaluate: denied, with the reason. It
         # raised out of the hook instead (a NUL byte in the path, say), and
@@ -577,6 +558,13 @@ def main() -> int:
         collision = _durable_collision(
             landing, me, workspace_root, claims,
             spelled=_spelled_relative_path(landing, workspace_root))
+        if collision is None and lexical_root != workspace_root:
+            lexical_path = _spelled_relative_path(lexical, lexical_root)
+            if lexical_path is not None:
+                lexical_claims = _durable_claims(lexical_root)
+                collision = _durable_collision(
+                    lexical, me, lexical_root, lexical_claims,
+                    spelled=lexical_path)
         if collision:
             durable_other, problem = collision
             note = (f"  note        : {problem}, so the edit cannot be proven "

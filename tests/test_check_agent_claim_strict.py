@@ -1490,3 +1490,85 @@ def test_a_root_level_name_that_begins_with_a_tilde_is_inside_a_claim_on_everyth
              file_path="~x")
     assert r.returncode == 2, r.stderr
     assert "DURABLE CLAIM COLLISION" in r.stderr
+
+
+# ------------------------------ round 15: a glob for a refused name, and a second repository
+
+
+@pytest.mark.parametrize("name, scope, outside", [
+    ("scripts/lib/x.", "scripts/lib/x[.]", "docs/x."),
+    ("scripts/lib/x ", "scripts/lib/x[ ]", "docs/x "),
+    ("~x", "[~]x", "docs/x."),
+])
+def test_hook_covers_a_refused_name_that_a_glob_scope_can_name(
+        tmp_path, name, scope, outside):
+    """The writer refuses a scope item whose part ends with a dot or a
+    space, or that begins with `~`, so the only legal spelling of a claim
+    on such a file is a glob (`x[.]`, `x[ ]`, `[~]x`). The hook refused the
+    literal path and compared only its stand-in, which the glob does not
+    match: a claim that names the file granted the edit (security, P2).
+    The scope is matched against the literal path as well."""
+    row = f"| T-9 | other_agent | 2026-12-01 | {scope} | main |\n"
+
+    r = _run(tmp_path, HEAD + row, file_path=name)
+    assert r.returncode == 2, (name, r.stderr)
+    assert "DURABLE CLAIM COLLISION" in r.stderr, r.stderr
+
+    r = _run(tmp_path, HEAD + row, file_path=outside)
+    assert r.returncode == 0, (name, r.stderr)
+    assert "COLLISION" not in r.stderr, r.stderr
+
+
+def _repository_with_row(path: Path, row: str | None) -> None:
+    """A repository on main whose committed table carries one row, or none."""
+    path.mkdir()
+    _git(path, "init", "-b", "main")
+    (path / "COLLAB.md").write_text(HEAD + (row or ""), encoding="utf-8")
+    _git(path, "add", "COLLAB.md")
+    _git(path, "commit", "-qm", "seed")
+
+
+def test_hook_answers_the_lexical_landing_in_the_repository_it_lies_in(tmp_path):
+    """A harness that removes `..` lexically can write into a repository
+    other than the one the path resolves into: with `A/link` pointing at
+    `B/sub`, `link/../scripts/lib/foo.py` resolves to `B/scripts/lib/foo.py`
+    and is written as `A/scripts/lib/foo.py`. The hook took the workspace
+    from the resolved landing, `_spelled_relative_path` returned None
+    against it, and the lexical file inside A's published claim was never
+    checked: the edit was granted (security, P2). Both landings are
+    answered for, each in the repository it lies in."""
+    a, b = tmp_path / "A", tmp_path / "B"
+    _repository_with_row(
+        a, "| T-9 | other_agent | 2026-12-01 | scripts/lib/** | main |\n")
+    _repository_with_row(b, None)
+    (b / "sub").mkdir()
+    (a / "link").symlink_to(b / "sub", target_is_directory=True)
+
+    for spelled in ("link/../scripts/lib/foo.py",
+                    str(a / "link" / ".." / "scripts/lib/foo.py")):
+        r = _hook_in(a, tmp_path, file_path=spelled)
+        assert r.returncode == 2, (spelled, r.stderr)
+        assert "DURABLE CLAIM COLLISION" in r.stderr, r.stderr
+        assert "other_agent" in r.stderr, r.stderr
+
+    # The same lexical path outside every claim is allowed.
+    r = _hook_in(a, tmp_path, file_path="link/../docs/x.md")
+    assert r.returncode == 0, r.stderr
+    assert "COLLISION" not in r.stderr, r.stderr
+
+
+def test_hook_answers_a_resolved_landing_claim_in_the_repository_it_lies_in(tmp_path):
+    """The other half of the same pair: the claim is in B, where the path
+    resolves, and A's table is empty. Adding the lexical landing must not
+    stop the resolved landing from being answered for."""
+    a, b = tmp_path / "A", tmp_path / "B"
+    _repository_with_row(a, None)
+    _repository_with_row(
+        b, "| T-9 | other_agent | 2026-12-01 | scripts/lib/** | main |\n")
+    (b / "sub").mkdir()
+    (a / "link").symlink_to(b / "sub", target_is_directory=True)
+
+    r = _hook_in(a, tmp_path, file_path="link/../scripts/lib/foo.py")
+    assert r.returncode == 2, r.stderr
+    assert "DURABLE CLAIM COLLISION" in r.stderr, r.stderr
+    assert "other_agent" in r.stderr, r.stderr
