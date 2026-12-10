@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import subprocess
 import sys
 from pathlib import Path
@@ -117,19 +116,32 @@ def _git_toplevel(start: Path) -> Path | None:
         return Path(proc.stdout.strip())
 
 
-def _workspace_root(data: dict) -> Path:
-    """Resolve authority at the payload workspace's own repo boundary."""
+def _reported_workspace(data: dict) -> tuple[Path, bool]:
+    """The workspace the harness reports, and whether it is a Git worktree.
+
+    The workspace is taken from the payload's working directory at its own
+    repository boundary: the top level of the repository that directory is
+    in. A nested Git repository is an authority boundary even when it has
+    no COLLAB.md. A directory in no repository is reported as itself and as
+    no worktree: it may hold several checkouts, and an edit in one of them
+    belongs to that checkout.
+    """
     cwd = data.get("cwd") if isinstance(data, dict) else None
     if not (isinstance(cwd, str) and cwd.strip()):
-        return REPO_ROOT
+        return REPO_ROOT, True
     try:
         start = Path(cwd).resolve()
     except (OSError, RuntimeError):
         start = Path(cwd)
     git_root = _git_toplevel(start)
-    # A nested Git repository is an authority boundary even when it has no
-    # COLLAB.md. Non-Git workspaces likewise remain isolated to their cwd.
-    return git_root if git_root is not None else start
+    if git_root is not None:
+        return git_root, True
+    return start, False
+
+
+def _workspace_root(data: dict) -> Path:
+    """Resolve authority at the payload workspace's own repo boundary."""
+    return _reported_workspace(data)[0]
 
 
 def _durable_claims(workspace_root: Path | str | None = None) -> list[dict]:
@@ -206,29 +218,75 @@ def _nearest_existing_directory(path: Path) -> Path:
     return start
 
 
-def _workspace_for(file_path: str, workspace_root: Path) -> Path:
-    """The workspace an edit belongs to.
+def _landing_path(file_path: str, workspace_root: Path | str | None = None) -> str:
+    """The path an edit lands on, spelled absolute.
 
-    Normally the one resolved from the reported working directory. An
-    absolute path can lie outside it: the edit was reported from another
-    directory, or it lands in another repository. The edit is governed by
-    the repository it lands in, so the workspace is then taken from the file.
+    An absolute path is taken as given. A relative path is measured from the
+    workspace the harness reports, which is where its target is counted from:
+    it may stay inside that workspace, or leave it with `..`.
     """
-    if not file_path or not Path(file_path).is_absolute():
-        return workspace_root
+    if not file_path or Path(file_path).is_absolute():
+        return file_path
+    root = Path(workspace_root) if workspace_root is not None else REPO_ROOT
+    return str(root / file_path)
+
+
+def _inside(path: Path, root: Path) -> bool:
+    """Whether ``path`` lands inside ``root``, once both are resolved."""
     try:
-        Path(file_path).resolve().relative_to(workspace_root.resolve())
-        return workspace_root
+        path.resolve().relative_to(root.resolve())
+        return True
     except (OSError, RuntimeError, ValueError):
-        pass
-    own = _git_toplevel(_nearest_existing_directory(Path(file_path)))
+        return False
+
+
+def _workspace_for(file_path: str, workspace_root: Path,
+                   workspace_is_repository: bool = True) -> Path:
+    """The workspace an edit belongs to: the one it lands in.
+
+    Normally the one resolved from the reported working directory. A path
+    can land outside it: an absolute path given from another directory, or a
+    relative one that leaves the workspace with `..` and lands in a sibling
+    worktree. The edit is governed by the repository it lands in, so the
+    workspace is then taken from the file. The same holds for a path inside
+    a reported directory that is no repository: the checkout it lands in
+    holds the claims. A nested repository inside a reported worktree is no
+    boundary of its own: a path in it is governed by the worktree reported.
+    """
+    landing = Path(_landing_path(file_path, workspace_root))
+    if workspace_is_repository and _inside(landing, workspace_root):
+        return workspace_root
+    own = _git_toplevel(_nearest_existing_directory(landing))
     try:
         if own is not None:
-            Path(file_path).resolve().relative_to(own)
+            landing.resolve().relative_to(own)
             return own
     except (OSError, RuntimeError, ValueError):
         pass
     return workspace_root
+
+
+def _relative_in_another_case(landing: Path, root: Path) -> str | None:
+    """The path relative to the workspace when it is typed in another
+    case, or None when it is not inside the workspace.
+
+    On a case-insensitive filesystem `Path.resolve()` keeps the case a path
+    is typed in, while git reports the workspace with the case the disk
+    spells it in. `relative_to` then fails. The filesystem is asked instead
+    whether the directory the path starts in is the workspace; when it is,
+    the path is inside it whatever the case (the scopes are compared
+    without case, as the writer compares them).
+    """
+    try:
+        parts = landing.resolve().parts
+        base = root.parts
+        if len(parts) <= len(base):
+            return None
+        if not os.path.samefile(Path(*parts[:len(base)]), root):
+            return None
+    except OSError:
+        return None
+    return "/".join(parts[len(base):])
 
 
 def _relative_path(file_path: str, workspace_root: Path | str | None = None) -> str:
@@ -242,14 +300,36 @@ def _relative_path(file_path: str, workspace_root: Path | str | None = None) -> 
     raw = (file_path or "").replace("\\", "/")
     root = Path(workspace_root) if workspace_root is not None else REPO_ROOT
     if raw:
+        landing = Path(_landing_path(file_path, root))
         try:
-            candidate = (Path(file_path) if Path(file_path).is_absolute()
-                         else root / file_path)
-            resolved = candidate.resolve().relative_to(root.resolve())
-            return resolved.as_posix()
+            return landing.resolve().relative_to(root.resolve()).as_posix()
         except (OSError, RuntimeError, ValueError):
             pass
+        other_case = _relative_in_another_case(landing, root)
+        if other_case is not None:
+            return other_case
     return raw[2:] if raw.startswith("./") else raw
+
+
+def _scope_problem(scope: str) -> str | None:
+    """Why the scopes of one live claim cannot be checked, or None.
+
+    The writer refuses to publish beside a live claim whose scope is empty
+    or is not a path it can compare
+    (`conductor.bridge._require_scope_disjoint`): the two cannot be proven
+    apart. The hook compared what it could and let the edit through, on a
+    scope the claim may own.
+    """
+    from conductor.bridge import _scope_pattern
+    from conductor.state import _scope_items
+
+    items = _scope_items(scope)
+    if not items:
+        return "the claim has no scope"
+    for item in items:
+        if _scope_pattern(item) is None:
+            return f"its scope {item!r} cannot be compared with a path"
+    return None
 
 
 def _scope_covers(scope: str, rel: str) -> bool:
@@ -260,41 +340,40 @@ def _scope_covers(scope: str, rel: str) -> bool:
     (conductor.bridge._scope_pattern and _may_overlap). The hook compared
     them as spelled, so a scope published as `Scripts/**` covered nothing
     here, and the edit the writer refuses to grant was allowed through. A
-    scope the writer cannot check safely covers nothing here either.
+    scope that cannot be checked covers nothing here; `_scope_problem` names
+    it, and the caller refuses the edit on it.
     """
     from conductor.bridge import _may_overlap, _scope_pattern
+    from conductor.state import _scope_items
 
     path = _scope_pattern(rel)
     if path is None:
         return False
     return any(_may_overlap(path, pattern)
-               for pattern in map(_scope_pattern, re.split(r"[;,]", scope))
+               for pattern in map(_scope_pattern, _scope_items(scope))
                if pattern is not None)
 
 
-def _durable_collision(file_path: str, agent: str,
-                       workspace_root: Path | str | None = None,
-                       claims: list[dict] | None = None) -> dict | None:
-    """The live claim of another owner that covers this path.
-
-    ``claims`` is the list the caller read; it is read here when none is
-    given."""
+def _durable_collision(file_path: str, agent: str, workspace_root: Path,
+                       claims: list[dict]) -> dict | None:
+    """The live claim of another owner, among the claims the caller read,
+    that covers this path, or whose scope cannot be checked."""
     rel = _relative_path(file_path, workspace_root)
-    for claim in _durable_claims(workspace_root) if claims is None else claims:
+    for claim in claims:
         if claim.get("agent", "").strip().lower() == agent.strip().lower():
             continue
-        if _scope_covers(claim.get("scope", ""), rel):
+        scope = claim.get("scope", "")
+        if _scope_problem(scope) is not None or _scope_covers(scope, rel):
             return claim
     return None
 
 
-def _has_own_durable_claim(file_path: str, agent: str,
-                            workspace_root: Path | str | None = None,
-                            claims: list[dict] | None = None) -> bool:
-    """Whether the agent's own live claim covers this path (``claims`` as in
-    `_durable_collision`)."""
+def _has_own_durable_claim(file_path: str, agent: str, workspace_root: Path,
+                           claims: list[dict]) -> bool:
+    """Whether the agent's own live claim, among the claims the caller read,
+    covers this path."""
     rel = _relative_path(file_path, workspace_root)
-    for claim in _durable_claims(workspace_root) if claims is None else claims:
+    for claim in claims:
         if claim.get("agent", "").strip().lower() != agent.strip().lower():
             continue
         if _scope_covers(claim.get("scope", ""), rel):
@@ -319,7 +398,11 @@ def main() -> int:
 
     if data.get("tool_name", "") not in GATE_TOOLS:
         return 0
-    file_path = (data.get("tool_input") or {}).get("file_path", "")
+    # NotebookEdit names the file it edits `notebook_path`; the other gated
+    # tools name it `file_path`. Read under one name only, a notebook edit
+    # returned here with no check at all.
+    tool_input = data.get("tool_input") or {}
+    file_path = tool_input.get("file_path") or tool_input.get("notebook_path") or ""
     if not file_path:
         return 0
 
@@ -329,8 +412,10 @@ def main() -> int:
         ac = None
 
     me = detect_agent()
-    workspace_root = _workspace_for(file_path, _workspace_root(data))
-    relative_path = _relative_path(file_path, workspace_root)
+    reported, reported_is_repository = _reported_workspace(data)
+    landing = _landing_path(file_path, reported)
+    workspace_root = _workspace_for(landing, reported, reported_is_repository)
+    relative_path = _relative_path(landing, workspace_root)
 
     try:
         other = ac.collision(relative_path, agent=me) if ac is not None else None
@@ -360,14 +445,18 @@ def main() -> int:
         # both questions below. Read per question, an edit on a shared
         # surface without a claim of its own cost two reads of each source.
         claims = _durable_claims(workspace_root)
-        durable_other = _durable_collision(file_path, me, workspace_root, claims)
+        durable_other = _durable_collision(landing, me, workspace_root, claims)
         if durable_other:
+            problem = _scope_problem(durable_other.get("scope", ""))
+            note = (f"  note        : {problem}, so the edit cannot be proven "
+                    "outside this claim\n" if problem else "")
             sys.stderr.write(
                 f"🛑 DURABLE CLAIM COLLISION — {durable_other['agent']} owns this surface\n\n"
                 f"  file        : {file_path}\n"
                 f"  task        : {durable_other['chunk']}\n"
                 f"  branch      : {durable_other['branch']}\n"
                 f"  scope       : {durable_other['scope']}\n"
+                f"{note}"
                 "  authority   : COLLAB.md/Git (canonical durable claim)\n"
             )
             return 2
@@ -378,7 +467,7 @@ def main() -> int:
                 mine = [c for c in ac.live() if c.get("agent") == me]
             except Exception:
                 mine = []
-            if not mine and not _has_own_durable_claim(file_path, me, workspace_root, claims):
+            if not mine and not _has_own_durable_claim(landing, me, workspace_root, claims):
                 sys.stderr.write(
                     f"🤝 ยังไม่ได้ประกาศ claim — กำลังแก้ shared surface ({file_path})\n"
                     f"   agent อื่นจะไม่รู้ว่าคุณทำอะไรอยู่ และอาจทำซ้ำ\n"

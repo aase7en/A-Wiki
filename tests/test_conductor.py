@@ -1152,9 +1152,10 @@ class TestClaimScopeFence:
             "r3": "| t1 | zcode | 2026-12-02 | a/** | main |\n\n## Done\n\n" + self.HEAD
                   + "| old | zcode | 2026-12-02 | z/** | main |\n",              # separate tables
             "r4": "\n| t1 | zcode | 2026-12-02 | a/** | main |\n",              # blank after separator
-            "r5": "| Chunk/WO | Agent | Claimed | Scope |\n|---|---|---|---|\n"
-                  "| t1 | zcode | 2026-12-02 | a/** |\n",                        # 4-col header
         }
+        # A claims table of four columns (`Chunk/WO | Agent | Claimed |
+        # Scope`), the shape templates/work-orders/COLLAB.md installs, is
+        # not malformed: K17 evaluates it.
         for name, body in bad.items():
             root = tmp_path / name
             self._refused(root, self._repo(root, monkeypatch, body), topic="t9", scope="q/**")
@@ -1312,7 +1313,7 @@ def _clone_with_a_published_tracking_ref(path, shape="packed", row=None):
     origin, seed = path / "origin.git", path / "seed"
     path.mkdir()
     _run_git(path, "init", "-b", "main", str(seed))
-    (seed / "COLLAB.md").write_text(TestSharedWorktreeScenarios.HEAD, encoding="utf-8")
+    (seed / "COLLAB.md").write_text(head, encoding="utf-8")
     for args in (["add", "COLLAB.md"], ["commit", "-qm", "empty table"]):
         _run_git(seed, *args)
     _run_git(path, "clone", "--quiet", "--bare", str(seed), str(origin))
@@ -2224,18 +2225,20 @@ class TestSharedWorktreeScenarios:
                            branch="Main")["claimed"] is True
 
     def test_k4_a_claims_table_of_another_width_is_not_evaluated(self, tmp_path):
-        """Fail closed on the header. The claims table has five columns, and
-        every reader takes the scope from the fourth and the branch from the
-        fifth. A table with six columns was accepted and read positionally:
+        """Fail closed on the header. The claims table has five columns, or
+        four that name the agent, the claim date and the scope (K17), and
+        every reader takes the scope from the fourth cell and the branch from
+        the fifth. A table with six columns was accepted and read positionally:
         the fourth cell of each row, a status here, became the scope, and the
         published claim matched nothing. A table whose header has another
-        width is not a table this code can evaluate."""
+        width, or four cells that do not name the scope, is not a table this
+        code can evaluate."""
         from conductor.bridge import ClaimConflict, _authority_claims
         wide = {
             "six": "| Chunk/WO | Agent | Claimed | Status | Scope | Branch |\n"
                    "|---|---|---|---|---|---|\n"
                    "| T-A | zcode | 2026-12-02 | active | scripts/** | main |\n",
-            "four": "| Chunk/WO | Agent | Claimed | Scope |\n|---|---|---|---|\n"
+            "four": "| Chunk/WO | Agent | Claimed | Status |\n|---|---|---|---|\n"
                     "| T-A | zcode | 2026-12-02 | scripts/** |\n",
         }
         for name, table in wide.items():
@@ -2527,3 +2530,186 @@ class TestSharedWorktreeScenarios:
         with pytest.raises(ClaimConflict, match="scope overlaps live claim"):
             self._claim(lone, topic="T-B", agent="zcode", scope="scripts/x.py")
         assert (lone / "COLLAB.md").read_bytes() == before
+
+    # ---- review round 8, at 18ad7b008. K17: the claims table that the
+    # tracked template `templates/work-orders/COLLAB.md` installs has four
+    # columns, and refusing it left a repository adopted from the template
+    # with no evaluable claim. K18 closes the last place a symbolic link was
+    # followed, on the way to a ref. K19 and K20 close what the shape rule
+    # cannot see: a hidden row of another width, and a header that was
+    # edited. K18, K19 and K20 are proven again through the real hook script
+    # in tests/test_check_agent_claim_strict.py.
+
+    FOUR = "| Chunk/WO | Agent | Claimed | Scope (files) |\n|---|---|---|---|\n"
+
+    def test_k17_a_claims_table_of_four_columns_is_evaluated(self, tmp_path):
+        """The table the tracked template installs. Its header has four
+        cells, and was refused as a table of another width by the writer, by
+        the hook's reader and by the entry gate: no claim in it could be
+        read, and the scope of a row in it was granted. The scope is the
+        fourth cell here as in any claims table. The writer publishes its
+        own row with a fifth cell, the branch, and that row is read with it."""
+        from conductor.bridge import ClaimConflict, _authority_claims
+        from conductor.gate import entry_gate
+        typed = "| T-A | zcode | 2026-12-02 | scripts/** |\n"        # no branch recorded
+        lone = self._repo_with_committed_table(tmp_path / "lone", self.FOUR + typed)
+
+        assert [(c["chunk"], c["scope"], c["branch"]) for c in _authority_claims(lone)] == [
+            ("T-A", "scripts/**", "")]
+        assert _authority_claims(lone, table_absent_ok=True) == _authority_claims(lone)
+        assert entry_gate(lone, topic="T-C", agent="bob")["checks"]["collab_read"] is True
+        with pytest.raises(ClaimConflict, match="scope overlaps live claim"):
+            self._claim(lone, topic="T-B", agent="zcode", scope="scripts/x.py")
+        assert self._claim(lone, topic="T-B", agent="zcode", scope="docs/**")["claimed"] is True
+        published = [line for line in (lone / "COLLAB.md").read_text(encoding="utf-8").splitlines()
+                     if line.startswith("| T-B | ")]
+        assert len(published) == 1 and published[0].endswith("| docs/** | main |")
+        for args in (["add", "COLLAB.md"], ["commit", "-qm", "publish T-B"]):
+            _run_git(lone, *args)
+        assert [(c["chunk"], c["branch"]) for c in _authority_claims(lone)] == [
+            ("T-A", ""), ("T-B", "main")]
+
+        # A row that records no branch binds the claim to the branch asked
+        # for, in its place: the checkout must be on that branch, and the
+        # result names it.
+        other = self._repo_with_committed_table(tmp_path / "other", self.FOUR + typed)
+        resumed = self._claim(other, topic="T-A", agent="zcode", scope="scripts/**")
+        assert resumed["claimed"] is True and resumed["branch"] == "main"
+        with pytest.raises(ClaimConflict, match="records no branch"):
+            self._claim(other, topic="T-A", agent="zcode", scope="scripts/**", branch="<branch>")
+        with pytest.raises(ClaimConflict):
+            self._claim(other, topic="T-A", agent="zcode", scope="scripts/**",
+                        branch="feature/elsewhere")
+
+    @pytest.mark.parametrize("place", ["refs/remotes/origin", "refs/remotes", "packed-refs"])
+    def test_k18_a_symbolic_link_on_the_way_to_a_ref_is_not_followed(self, tmp_path, place):
+        """Fail closed. K12 covers a link at a ref's own path. Git creates no
+        symbolic link under `.git/refs` either, nor at the `packed-refs`
+        file, and a link at a directory on the way to the ref was followed.
+        Pointed at a store without the fetched tip, it decided what the
+        listing showed: the older packed commit was served, which has no
+        published row, and the writer granted the published scope."""
+        import shutil
+        from conductor.bridge import ClaimConflict, _authority_claims
+        clone = _clone_with_a_published_tracking_ref(tmp_path / "clone", "packed")
+        git = clone / ".git"
+        away = tmp_path / "away"
+        away.mkdir()
+        if place == "packed-refs":
+            shutil.copy(git / "packed-refs", away / "packed-refs")
+            (git / "refs" / "remotes" / "origin" / "main").unlink()
+            (git / "packed-refs").unlink()
+            (git / "packed-refs").symlink_to(away / "packed-refs")
+        else:
+            shutil.rmtree(git / place)
+            (git / place).symlink_to(away, target_is_directory=True)
+
+        for view in (dict(), dict(table_absent_ok=True)):       # writer, hook
+            with pytest.raises(ClaimConflict, match="symbolic link"):
+                _authority_claims(clone, **view)
+        with pytest.raises(ClaimConflict, match="symbolic link"):
+            self._claim(clone, topic="T-B", agent="zcode", scope="scripts/x.py")
+        assert "T-B" not in (clone / "COLLAB.md").read_text(encoding="utf-8")
+
+    # A row the shape rule does not know, and one it knows with an empty
+    # owner or scope cell: each is reported, by its place or by its shape.
+    HIDDEN_ROWS = {
+        "four cells": ("| T-A | zcode | 2026-12-02 | scripts/** |",
+                       "resumes at line 4"),
+        "six cells": ("| T-A | zcode | 2026-12-02 | scripts/** | main | x |",
+                      "resumes at line 4"),
+        "no owner": ("| T-A |  | 2026-12-02 | scripts/** | main |",
+                     "resumes at line 4|outside a recognised claims table"),
+        "no scope": ("| T-A | zcode | 2026-12-02 |  | main |",
+                     "resumes at line 4|outside a recognised claims table"),
+    }
+
+    @pytest.mark.parametrize("row, reported", HIDDEN_ROWS.values(), ids=HIDDEN_ROWS.keys())
+    def test_k19_a_hidden_row_of_any_shape_is_not_read_as_absent(self, tmp_path, row, reported):
+        """Fail closed on the place of a row, whatever the row looks like.
+        The content check recognised a claim row left outside the claims
+        table by its shape: five cells, an owner and a scope. A stray line
+        typed before a row of four cells (the shape the tracked template
+        has), of six, or with an empty owner or scope cell, left that row
+        outside the table where no reader counted it, and it had no shape
+        the check knew. Its scope was granted, on the accepted line and in
+        the checkout alike."""
+        from conductor.bridge import ClaimConflict, _authority_claims
+        from conductor.gate import entry_gate
+        damaged = self.HEAD + "a note typed inside the table\n" + row + "\n"
+        lone = self._repo_with_committed_table(tmp_path / "lone", damaged)
+        (lone / "COLLAB.md").write_text(self.HEAD, encoding="utf-8")
+
+        for view in (dict(), dict(table_absent_ok=True)):       # writer, hook
+            with pytest.raises(ClaimConflict, match=reported):
+                _authority_claims(lone, **view)
+        with pytest.raises(ClaimConflict, match=reported):
+            self._claim(lone, topic="T-B", agent="zcode", scope="scripts/x.py")
+        assert "T-B" not in (lone / "COLLAB.md").read_text(encoding="utf-8")
+
+        root, _other = self._shared_repo(tmp_path)              # the checkout's table
+        (root / "COLLAB.md").write_text(damaged, encoding="utf-8")
+        before = (root / "COLLAB.md").read_bytes()
+        with pytest.raises(ClaimConflict, match="^CLAIM_TABLE_UNAVAILABLE: .*(" + reported + ")"):
+            self._claim(root, topic="T-B", agent="zcode", scope="scripts/x.py")
+        assert (root / "COLLAB.md").read_bytes() == before
+        verdict = entry_gate(root, topic="T-A", agent="bob")
+        assert verdict["verdict"] == "NO-GO"
+        assert verdict["checks"]["collab_read"] is False
+
+    def test_k20_a_claims_header_that_was_edited_is_not_read_as_no_claims(self, tmp_path):
+        """Fail closed on the header itself. The strict reader finds the
+        claims table by the exact spelling of its first cell. A space typed
+        into that cell leaves every row under it outside the recognised
+        table. K11 has it with rows of five cells, which the content check
+        knows; with rows of four cells, under the template's header, the
+        table read as having no claim at all."""
+        from conductor.bridge import ClaimConflict, _authority_claims
+        from conductor.gate import entry_gate
+        edited = ("| Chunk / WO | Agent | Claimed | Scope (files) |\n|---|---|---|---|\n"
+                  "| T-A | zcode | 2026-12-02 | scripts/** |\n")
+        lone = self._repo_with_committed_table(tmp_path / "lone", edited)
+        (lone / "COLLAB.md").write_text(self.HEAD, encoding="utf-8")
+
+        for view in (dict(), dict(table_absent_ok=True)):       # writer, hook
+            with pytest.raises(ClaimConflict, match="not spelled `Chunk/WO`"):
+                _authority_claims(lone, **view)
+        with pytest.raises(ClaimConflict, match="not spelled `Chunk/WO`"):
+            self._claim(lone, topic="T-B", agent="zcode", scope="scripts/x.py")
+        assert "T-B" not in (lone / "COLLAB.md").read_text(encoding="utf-8")
+
+        root, _other = self._shared_repo(tmp_path)              # the checkout's table
+        (root / "COLLAB.md").write_text(edited, encoding="utf-8")
+        before = (root / "COLLAB.md").read_bytes()
+        with pytest.raises(ClaimConflict,
+                           match="^CLAIM_TABLE_UNAVAILABLE: .*not spelled `Chunk/WO`"):
+            self._claim(root, topic="T-B", agent="zcode", scope="scripts/x.py")
+        assert (root / "COLLAB.md").read_bytes() == before
+        verdict = entry_gate(root, topic="T-A", agent="bob")
+        assert verdict["verdict"] == "NO-GO"
+        assert verdict["checks"]["collab_read"] is False
+
+    def test_k21_the_branch_checks_of_the_writer_ask_the_checkout_repository(
+            self, tmp_path, monkeypatch):
+        """A rule of the writer. The authority read inherits none of the git
+        variables that can move a read to another repository (S1o, K9). The
+        two checks that bind a claim to its branch did: with `GIT_DIR`
+        inherited from a process that pointed it at another repository, the
+        branch asked for was resolved there, and a claim was written in this
+        checkout for a branch this repository does not have."""
+        from conductor.bridge import ClaimConflict
+        lone = self._repo_with_committed_table(tmp_path / "lone", self.HEAD)   # on `main` only
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        _run_git(elsewhere, "init", "-b", "feature/other")
+        (elsewhere / "README.md").write_text("x\n", encoding="utf-8")
+        for args in (["add", "README.md"], ["commit", "-qm", "init"]):
+            _run_git(elsewhere, *args)
+        monkeypatch.setenv("GIT_DIR", str(elsewhere / ".git"))
+
+        with pytest.raises(ClaimConflict, match="branch ref unresolved: 'feature/other'"):
+            self._claim(lone, topic="T-A", agent="zcode", scope="scripts/**",
+                        branch="feature/other")
+        assert "T-A" not in (lone / "COLLAB.md").read_text(encoding="utf-8")
+        # The branch this checkout is on is found as usual.
+        assert self._claim(lone, topic="T-A", agent="zcode", scope="scripts/**")["claimed"] is True

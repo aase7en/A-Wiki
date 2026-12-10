@@ -21,7 +21,8 @@ from datetime import date
 from pathlib import Path
 
 from .gate import entry_gate
-from .state import _DONE_MARKER, live_claims, parse_claims
+from .state import (_DONE_MARKER, _SEP_CELL, _claims_header_width,
+                    _expected_cells, _row_widths, live_claims, parse_claims)
 
 SCHEMA = "awiki-conductor/v1"
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -115,7 +116,11 @@ def _mirror_local_claim(*, topic: str, agent: str, scope: str,
 
 
 def _require_branch_ref(repo_root: Path, branch: str) -> str:
-    """Resolve one exact local/origin branch ref before durable claim creation."""
+    """Resolve one exact local/origin branch ref before durable claim creation.
+
+    Asked of the checkout's own repository: the git variables that can move
+    a read to another repository are not inherited, as in the authority read
+    (K21)."""
     name = branch.strip()
     if not name or name.startswith("<"):
         raise ClaimConflict("new durable claim requires an exact branch")
@@ -125,6 +130,7 @@ def _require_branch_ref(repo_root: Path, branch: str) -> str:
                 ["git", "rev-parse", "--verify", f"{ref}^{{commit}}"],
                 cwd=str(repo_root), capture_output=True, text=True,
                 encoding="utf-8", errors="replace", timeout=15,
+                env=_authority_git_env(),
             )
         except (OSError, subprocess.SubprocessError):
             proc = None
@@ -134,13 +140,17 @@ def _require_branch_ref(repo_root: Path, branch: str) -> str:
 
 
 def _require_checkout_branch(repo_root: Path, branch: str) -> str:
-    """Require the mutating checkout itself to be attached to the durable branch."""
+    """Require the mutating checkout itself to be attached to the durable branch.
+
+    Asked of the checkout itself, with the same environment as the branch
+    ref (K21)."""
     name = branch.strip()
     try:
         proc = subprocess.run(
             ["git", "branch", "--show-current"],
             cwd=str(repo_root), capture_output=True, text=True,
             encoding="utf-8", errors="replace", timeout=15,
+            env=_authority_git_env(),
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise ClaimConflict(f"checkout branch unavailable: {exc}") from None
@@ -311,7 +321,6 @@ def add_claim(repo_root: Path | None = None, topic: str = "",
 
 
 _SCOPE_META = re.compile(r"[*?\[]")
-_SEP_CELL = re.compile(r":?-+:?")
 
 
 def _cells(line: str) -> list[str]:
@@ -370,7 +379,7 @@ def _require_scope_disjoint(root: Path, claims: list[dict], topic: str, scope: s
     So does an id that differs from it only by case: two claims that readers
     cannot tell apart.
     """
-    from .state import _scope_items, live_claims
+    from .state import _scope_items
     # Every row is checked, from the checkout AND the accepted line. Rows
     # are NOT deduplicated by task id: a same-id row with a narrower scope in a
     # stale checkout must never hide the accepted line's wider, published scope.
@@ -488,10 +497,11 @@ def _authority_claims(root: Path, *, table_absent_ok: bool = False) -> list[dict
        to an authority ref must be listable before the listing is believed.
        An authority ref is present only under its exact name, and a ref that
        is not listed is absent only if nothing sits at its own path
-       (``rev-parse --git-path``), under that name as spelled. A symbolic
-       link at that path is refused: git creates none there, and one put
-       there by hand is followed, to another ref or to nothing. Nothing is
-       concluded from git's prose: it depends on the locale.
+        (``rev-parse --git-path``), under that name as spelled. A symbolic
+        link is refused: at the ref's own path, which git creates none at,
+        on the way to it, and at the packed-refs file. One put there by
+        hand is followed, to another ref or to nothing. Nothing is
+        concluded from git's prose: it depends on the locale.
     3. commit. The listed object is a commit (``cat-file -t``).
     4. table. The commit's tree can be LISTED (``ls-tree``). An empty listing
        of a readable tree is the one case of "no table". An entry that is not
@@ -527,13 +537,30 @@ def _authority_claims(root: Path, *, table_absent_ok: bool = False) -> list[dict
         path = Path(where.stdout.strip())
         if not path.is_absolute():
             path = root / path
-        # Every directory on the way to the ref must be LISTABLE. The
-        # iterator walks them and skips one it cannot read without a word:
-        # an older packed entry is then served under the same name, or the
-        # ref is not listed at all. Nothing is concluded about the ref until
-        # each of them has answered.
+        # Every directory on the way to the ref must be a DIRECTORY of its
+        # own and LISTABLE. The iterator walks them and skips one it cannot
+        # read without a word: an older packed entry is then served under
+        # the same name, or the ref is not listed at all. Nothing is
+        # concluded about the ref until each of them has answered. A
+        # symbolic link among them is followed the same way: to a directory
+        # holding an older ref, which is then served under this name. The
+        # links are asked for before anything is listed: pointed at an
+        # empty directory, a link makes the next directory on the way
+        # vanish, and the ref would read as absent before the link is
+        # reached.
+        # The packed refs are read by the same listing as the loose refs. A
+        # symbolic link put in their place is followed to another file, and
+        # an older entry there is served for a ref whose loose file is gone.
+        # Asked first: a repository whose refs are all packed has no
+        # directory on the way to the ref.
+        if os.path.islink(path.parents[len(ref.split("/")) - 1] / "packed-refs"):
+            raise _unreadable(ref, "a symbolic link sits at the packed-refs file")
+        on_the_way = path.parents[:len(ref.split("/")) - 1]
+        for directory in on_the_way:
+            if os.path.islink(directory):
+                raise _unreadable(ref, "a symbolic link sits on the way to the ref")
         names: list[str] = []
-        for index, directory in enumerate(path.parents[:len(ref.split("/")) - 1]):
+        for index, directory in enumerate(on_the_way):
             try:
                 listed = os.listdir(directory)
             except FileNotFoundError:
@@ -665,9 +692,9 @@ def _authority_claims(root: Path, *, table_absent_ok: bool = False) -> list[dict
 
 def _locate_claims_region(collab: Path):
     """Read-only. Return (lines keepends, insert_at, bom, newline, raw, claims).
-    Rejects: !=1 claims header, header !=5 cols, missing/non-adjacent separator,
-    wrong-width rows, blank lines inside region, a table resuming after the
-    region, disagreement with parse_claims_strict, and a claim-shaped row
+    Rejects: !=1 claims header, a header of another width, missing/non-adjacent
+    separator, wrong-width rows, blank lines inside region, a table resuming
+    after the region, disagreement with parse_claims_strict, and a claim row
     left outside the table by a stray line or a conflict marker."""
     from .state import (ClaimLookupError, _parse_claims_strict_text,
                         claims_table_defects)
@@ -680,24 +707,28 @@ def _locate_claims_region(collab: Path):
         claims = _parse_claims_strict_text(text)
     except ClaimLookupError as exc:
         raise ClaimConflict(str(exc)) from None
-    lines = text.splitlines(keepends=True)
-    headers = [i for i, l in enumerate(lines)
-               if l.strip().startswith("|") and _cells(l)[0].lower() == "chunk/wo"]
-    if len(headers) != 1:
-        raise ClaimConflict(f"CLAIM_TABLE_AMBIGUOUS: {len(headers)} claims headers, expected exactly 1")
-    h = headers[0]
-    if len(_cells(lines[h])) != 5 or h + 1 >= len(lines) or not lines[h + 1].strip().startswith("|"):
-        raise ClaimConflict("CLAIM_TABLE_MALFORMED: 5-column claims header with separator required")
     # The same content rule as the accepted line, for the checkout's own
     # table. A stray line or a conflict marker between the separator and a
     # row leaves that row outside the recognised table, where neither this
-    # reader nor the strict one counts it: the scope it claims was granted,
-    # and the new row written into the damaged file (K14).
+    # reader nor the strict one counts it: the scope it claimed was granted,
+    # and the new row written into the damaged file (K14). It runs before
+    # the table is located, so that a header the strict reader cannot find
+    # is reported by what is wrong with it.
     defects = claims_table_defects(text, "the checkout's claims table")
     if defects:
         raise ClaimConflict(f"CLAIM_TABLE_UNAVAILABLE: {defects[0]}")
+    lines = text.splitlines(keepends=True)
+    headers = [i for i, l in enumerate(lines)
+               if l.strip().startswith("|")
+               and _claims_header_width(_cells(l)) is not None]
+    if len(headers) != 1:
+        raise ClaimConflict(f"CLAIM_TABLE_AMBIGUOUS: {len(headers)} claims headers, expected exactly 1")
+    h = headers[0]
+    width = _claims_header_width(_cells(lines[h]))
+    if width is None or h + 1 >= len(lines) or not lines[h + 1].strip().startswith("|"):
+        raise ClaimConflict("CLAIM_TABLE_MALFORMED: claims header with separator required")
     sep = _cells(lines[h + 1])
-    if len(sep) != 5 or not all(_SEP_CELL.fullmatch(c) for c in sep):
+    if len(sep) != width or not all(_SEP_CELL.fullmatch(c) for c in sep):
         raise ClaimConflict("CLAIM_TABLE_MALFORMED: separator must follow claims header directly")
     newline = "\r\n" if lines[h + 1].endswith("\r\n") else "\n"
     end = h + 2
@@ -705,8 +736,10 @@ def _locate_claims_region(collab: Path):
         cells = _cells(lines[end])
         if cells[0].lower() == "lane":
             break
-        if len(cells) != 5:
-            raise ClaimConflict(f"CLAIM_TABLE_MALFORMED: line {end + 1} has {len(cells)} cells, expected 5")
+        if len(cells) not in _row_widths(width):
+            raise ClaimConflict(
+                f"CLAIM_TABLE_MALFORMED: line {end + 1} has {len(cells)} cells, "
+                f"expected {_expected_cells(width)}")
         end += 1
     nxt = end
     while nxt < len(lines) and not lines[nxt].strip():
@@ -781,11 +814,21 @@ def _add_claim_unlocked(repo_root: Path | None = None, topic: str = "",
                     f"'{topic}' scope mismatch: durable={durable_scope!r}, "
                     f"requested={requested_scope!r}")
         durable_branch = c["branch"].strip()
-        if branch != "<branch>" and branch.strip() != durable_branch:
-            raise ClaimConflict(
-                f"'{topic}' branch mismatch: durable={c['branch']!r}, requested={branch!r}")
-        _require_branch_ref(root, durable_branch)
-        _require_checkout_branch(root, durable_branch)
+        if durable_branch:
+            if branch != "<branch>" and branch.strip() != durable_branch:
+                raise ClaimConflict(
+                    f"'{topic}' branch mismatch: durable={c['branch']!r}, requested={branch!r}")
+            bound = durable_branch
+        else:
+            # A row of four cells records no branch (a claims table with
+            # four columns). The claim is bound to one all the same: the
+            # branch asked for now is verified in its place.
+            if branch == "<branch>" or not branch.strip():
+                raise ClaimConflict(
+                    f"'{topic}' records no branch; an exact branch is required to resume it")
+            bound = branch
+        _require_branch_ref(root, bound)
+        _require_checkout_branch(root, bound)
         _require_scope_disjoint(root, claims, topic, c["scope"], agent)  # fail closed before mirror
         from .state import ClaimLookupError, claim_generation
         try:
@@ -799,7 +842,7 @@ def _add_claim_unlocked(repo_root: Path | None = None, topic: str = "",
             session_id=session_id)
         return _claim_result(
             topic=topic, generation=generation, scope=c["scope"],
-            branch=c["branch"], already=True, mirror=mirror)
+            branch=bound, already=True, mirror=mirror)
 
     if scope == "<scope>" or not scope.strip():
         raise ClaimConflict("new durable claim requires an exact scope")

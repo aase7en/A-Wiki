@@ -177,17 +177,141 @@ def test_malformed_header_refuses(tmp_path, header):
 
 
 def test_defects_report_a_header_of_another_width_instead_of_raising():
-    """`claims_table_defects` only reports. On a claims header with other
-    than five columns it raised instead, and a caller that asked it alone
-    got an exception where it expected a verdict. The tracked template
-    `templates/work-orders/COLLAB.md` has such a header."""
-    text = "| Chunk/WO | Agent | Claimed | Scope (files) |\n|---|---|---|---|\n" + ROW
+    """`claims_table_defects` only reports. On a claims header it cannot
+    read it raised instead, and a caller that asked it alone got an
+    exception where it expected a verdict."""
+    text = ("| Chunk/WO | Agent | Claimed | Status | Scope | Branch |\n"
+            "|---|---|---|---|---|---|\n" + ROW)
     defects = state.claims_table_defects(text)
     assert len(defects) == 1
     assert "the accepted claims table cannot be read as a claims table" in defects[0]
-    assert "4 cells, expected 5" in defects[0]
+    assert "6 cells" in defects[0]
     assert state.claims_table_defects(text, "the checkout's claims table") == [
         defects[0].replace("the accepted claims table", "the checkout's claims table")]
+
+
+# The claims table `templates/work-orders/COLLAB.md` installs: four columns.
+FOUR = "| Chunk/WO | Agent | Claimed | Scope (files) |\n|---|---|---|---|\n"
+FOUR_ROW = "| WO-P1-552 | owner | 2026-11-06 | conductor/** |\n"
+
+
+def test_a_claims_table_of_four_columns_is_read(tmp_path):
+    """The header of the tracked template. It was refused as a table of
+    another width, and with it every row in it: no reader could evaluate the
+    claims of a repository adopted from the template. The scope is the fourth
+    cell in this table as in any other, so the table is evaluated. A
+    five-cell row under the four-column header is a row the claim writer
+    publishes, with the branch in a fifth cell; it is read with its branch."""
+    collab = tmp_path / "COLLAB.md"
+    collab.write_text(FOUR + FOUR_ROW + ROW, encoding="utf-8")
+
+    claims = state.parse_claims_strict(collab)
+
+    assert [(c["chunk"], c["scope"], c["branch"]) for c in claims] == [
+        ("WO-P1-552", "conductor/**", ""), ("WO-P1-551", "conductor/**", "main")]
+
+
+@pytest.mark.parametrize("header", [
+    "| Chunk/WO | Agent | Claimed | Status |\n|---|---|---|---|\n",   # the scope is not named
+    "| Chunk/WO | Owner | Claimed | Scope |\n|---|---|---|---|\n",     # the agent is not named
+])
+def test_a_claims_header_of_four_cells_must_name_its_columns(tmp_path, header):
+    """With four cells the readers can take the scope from the fourth cell
+    only when the header says that is what it is. A four-column table of
+    other columns is a table of another width."""
+    collab = tmp_path / "COLLAB.md"
+    collab.write_text(header + ROW, encoding="utf-8")
+    with pytest.raises(state.ClaimLookupError, match="claims header at line 1 has 4 cells"):
+        state.parse_claims_strict(collab)
+
+
+@pytest.mark.parametrize("header, row, expected", [
+    (FOUR, "| WO-X | o | d | s | b | x |\n", "expected 4 or 5 cells, got 6"),
+    (HEADER, "| WO-X | o | d | s |\n", "expected 5 cells, got 4"),
+])
+def test_a_row_has_the_width_of_its_header_or_of_the_writers_row(tmp_path, header, row, expected):
+    """Under four columns a row has four cells or five; under five, five. A
+    row of four cells under a five-column header is still a wrong-width row,
+    and six cells are wrong under either."""
+    collab = tmp_path / "COLLAB.md"
+    collab.write_text(header + row, encoding="utf-8")
+    with pytest.raises(state.ClaimLookupError,
+                       match="CLAIM_TABLE_MALFORMED: line 3, " + expected):
+        state.parse_claims_strict(collab)
+
+
+def test_a_placeholder_row_outside_the_table_is_not_a_hidden_claim():
+    """The other side of the shape rule. A `_`-prefixed row is the reader's
+    own placeholder wherever it lies, and makes no table unevaluable."""
+    text = (HEADER + "\nThe table ends at this paragraph.\n"
+            + "| _T-OLD | owner | 2026-12-10 | scripts/** | main |\n")
+    assert state.claims_table_defects(text) == []
+
+
+HIDDEN = {
+    "four cells": "| T-H | other | 2026-12-10 | scripts/** |",
+    "six cells": "| T-H | other | 2026-12-10 | scripts/** | main | x |",
+    "no owner": "| T-H |  | 2026-12-10 | scripts/** | main |",
+    "no scope": "| T-H | other | 2026-12-10 |  | main |",
+}
+
+
+@pytest.mark.parametrize("row", HIDDEN.values(), ids=HIDDEN.keys())
+@pytest.mark.parametrize("typed", ["a note typed inside the table\n", "<<<<<<< HEAD\n"])
+def test_a_table_that_resumes_the_claims_table_is_reported_whatever_its_rows_look_like(row, typed):
+    """A line typed inside the claims table ends it for the strict reader,
+    and the rows after it are not read. The content check found them by
+    shape, which is five cells with an owner and a scope: a row of four
+    cells (the template's shape), of six, or with an empty owner or scope
+    cell was not reported, and its scope was granted. It is reported by its
+    place now: the table resumes on the very next line."""
+    defects = state.claims_table_defects(HEADER + typed + row + "\n", "the checkout's claims table")
+    assert defects[-1] == (
+        "the checkout's claims table resumes at line 4 after a line typed "
+        "inside it; the rows there are not read")
+
+
+def test_the_lanes_table_may_follow_the_claims_table():
+    """The other side of the resume rule. The Lanes table has a header of
+    its own and may sit right after the claims table, with or without a
+    blank line between."""
+    lanes = ("| Lane | theme | owns | never |\n|---|---|---|---|\n"
+             "| A | ui | docs/** | tests/** |\n")
+    assert state.claims_table_defects(HEADER + ROW + lanes) == []
+    assert state.claims_table_defects(HEADER + ROW + "\n" + lanes) == []
+
+
+def test_a_claims_header_with_a_space_typed_into_it_is_reported():
+    """The strict reader finds the claims table by the exact spelling of its
+    header cell. A space typed into that cell leaves the rows under it
+    outside the recognised table, where a row of four cells has no shape the
+    content check recognises. The header is reported itself."""
+    edited = ("| Chunk / WO | Agent | Claimed | Scope (files) |\n|---|---|---|---|\n"
+              "| T-H | other | 2026-12-10 | scripts/** |\n")
+    assert state.claims_table_defects(edited) == [
+        "the accepted claims table has a claims header at line 1 that is not "
+        "spelled `Chunk/WO`; the rows under it are not read"]
+    # Under an edited header of five columns the rows have the shape of
+    # claim rows and are reported by it first (K11).
+    five = ("| Chunk / WO | Agent | Claimed | Scope | Branch / PR |\n"
+            "|---|---|---|---|---|\n| T-H | other | 2026-12-10 | scripts/** | main |\n")
+    defects = state.claims_table_defects(five)
+    assert len(defects) == 2
+    assert defects[0].startswith("1 claim-shaped row")
+
+
+@pytest.mark.parametrize("row", [
+    "| T-H |  | 2026-12-10 | scripts/** | main |",
+    "| T-H | other | 2026-12-10 |  | main |",
+])
+def test_a_claim_row_with_no_owner_or_no_scope_is_still_a_claim_row(row):
+    """A row is a claim whatever its cells hold (K11). One typed without an
+    owner, or without a scope, did not have the shape of a claim row and was
+    not reported outside the table."""
+    text = HEADER + "\nThe table ends at this paragraph.\n" + row + "\n"
+    assert state.claims_table_defects(text) == [
+        "1 claim-shaped row(s) in the accepted claims table lie outside a "
+        "recognised claims table (first at line 5)"]
 
 
 @pytest.mark.parametrize("old,new,error", [

@@ -69,6 +69,59 @@ def parse_claims_strict(collab: Path) -> list[dict]:
     return _parse_claims_strict_text(text)
 
 
+_SEP_CELL = re.compile(r":?-+:?")
+
+
+def _split_row(line: str) -> list[str]:
+    """The cells of one table row. Only the outer delimiters are removed;
+    empty edge cells are kept."""
+    body = line[1:-1] if line.endswith("|") else line[1:]
+    return [cell.strip() for cell in body.split("|")]
+
+
+def _name(cell: str) -> str:
+    """A header cell as a name: lower case, letters and digits only."""
+    return re.sub(r"[^a-z0-9]+", "", cell.lower())
+
+
+def _claims_header_width(cells: list[str]) -> int | None:
+    """The width of a claims header, or None for any other row.
+
+    A claims header starts with ``Chunk/WO``. With five cells that is all the
+    readers need: they take the owner, the date, the scope and the branch
+    from fixed positions. A header of four cells must also NAME the columns:
+    `templates/work-orders/COLLAB.md` installs one (`Chunk/WO | Agent |
+    Claimed | Scope (files)`), and every repository adopted from it holds
+    its claims there. In that table the scope is the fourth cell as well, so
+    the readers can evaluate it. They refused it as a table of another
+    width, and in such a repository no edit could prove itself outside a
+    claim.
+    """
+    if cells[0].lower() != "chunk/wo":
+        return None
+    if len(cells) == 5:
+        return 5
+    if (len(cells) == 4 and [_name(cell) for cell in cells[1:3]] == ["agent", "claimed"]
+            and _name(cells[3]).startswith("scope")):
+        return 4
+    return None
+
+
+def _row_widths(width: int) -> tuple[int, ...]:
+    """The widths a row may have under a claims header of ``width`` cells.
+
+    Under five columns a row has five cells. Under four it has four (no
+    branch is recorded), or five: the claim writer publishes its row with
+    the branch in a fifth cell, in a table whose header has four as in any
+    other.
+    """
+    return (width, 5) if width == 4 else (5,)
+
+
+def _expected_cells(width: int) -> str:
+    return "4 or 5" if width == 4 else "5"
+
+
 def _table_rows(text: str):
     """Yield ``(number, cells, width)`` for every table row in ``text``.
 
@@ -79,10 +132,12 @@ def _table_rows(text: str):
     module share this one walk, so none of them can disagree with another
     about where the table ends.
 
-    A claims header has exactly five columns. Every reader takes the owner,
-    the date, the scope and the branch from fixed positions, so a table of
-    another width is not a table any of them can evaluate: read positionally,
-    its fourth cell (a status, say) would be taken for the scope.
+    A claims header has exactly five columns, or four that name the agent,
+    the date and the scope (`_claims_header_width`). Every reader takes the
+    owner, the date, the scope and the branch from fixed positions, so a
+    table of another width is not a table any of them can evaluate: read
+    positionally, its fourth cell (a status, say) would be taken for the
+    scope.
     """
     width = 0
     lines = text.splitlines()
@@ -93,15 +148,15 @@ def _table_rows(text: str):
         if not line.startswith("|"):
             width = 0
             continue
-        # Remove only the outer delimiters; preserve empty edge cells.
-        body = line[1:-1] if line.endswith("|") else line[1:]
-        cells = [cell.strip() for cell in body.split("|")]
+        cells = _split_row(line)
         if cells[0].lower() == "chunk/wo":
-            if len(cells) != 5:
+            header = _claims_header_width(cells)
+            if header is None:
                 raise ClaimLookupError(
                     f"CLAIM_TABLE_MALFORMED: claims header at line {number} has "
-                    f"{len(cells)} cells, expected 5")
-            width = len(cells)
+                    f"{len(cells)} cells, expected 5, or 4 that name Agent, "
+                    "Claimed and Scope")
+            width = header
             continue
         if cells[0].lower() == "lane":
             # A different table needs a matching separator, not just a Lane cell.
@@ -109,7 +164,7 @@ def _table_rows(text: str):
             if separator.startswith("|") and separator.endswith("|"):
                 separator_cells = [cell.strip() for cell in separator[1:-1].split("|")]
                 if len(separator_cells) == len(cells) and all(
-                        re.fullmatch(r":?-+:?", cell) for cell in separator_cells):
+                        _SEP_CELL.fullmatch(cell) for cell in separator_cells):
                     width = 0
                     continue
         yield number, cells, width
@@ -121,16 +176,17 @@ def _parse_claims_strict_text(text: str) -> list[dict]:
     for _number, cells, width in _table_rows(text):
         if not width:
             continue
-        if len(cells) != width:
+        if len(cells) not in _row_widths(width):
             raise ClaimLookupError(
-                f"CLAIM_TABLE_MALFORMED: line {_number}, expected {width} cells, got {len(cells)}")
+                f"CLAIM_TABLE_MALFORMED: line {_number}, expected "
+                f"{_expected_cells(width)} cells, got {len(cells)}")
         if all(_SEP_CELL.fullmatch(cell) for cell in cells):
             continue
         if cells[0].startswith("_"):
             continue
         claims.append({
             "chunk": cells[0], "agent": cells[1], "claimed": cells[2],
-            "scope": cells[3], "branch": cells[4],
+            "scope": cells[3], "branch": cells[4] if len(cells) > 4 else "",
         })
     return claims
 
@@ -162,25 +218,66 @@ def live_claims(claims: list[dict]) -> list[dict]:
     return live
 
 
-_SEP_CELL = re.compile(r":?-+:?")
-
-
 def _claim_shaped(cells: list[str]) -> bool:
     """Whether table cells have the shape of a claim row, whichever table
-    they sit in: five cells, a task id (one word) in the first, an owner, a
-    scope, and anything at all in the third.
+    they sit in: five cells and a task id (one word) in the first.
 
-    The third cell is the date a claim was taken, and a row is a claim
-    whatever it holds: an ISO date, nothing, ``today`` (the spelling the
-    entry gate itself suggests) or a typo. Recognising only an ISO date or an
-    empty cell left a hand-typed row outside the table unreported, and the
-    scope it claimed was granted (K11). A separator row is not a claim row.
+    The other cells are not looked at. The second is the owner of a claim,
+    the third the date it was taken and the fourth its scope, and a row is a
+    claim whatever they hold: an ISO date, nothing, ``today`` (the spelling
+    the entry gate itself suggests), a typo, or no owner and no scope at
+    all. Recognising only some of these left a hand-typed row outside the
+    table unreported, and the scope it claimed was granted (K11). A separator
+    row is not a claim row.
     """
-    if len(cells) != 5 or not cells[1] or not cells[3] or cells[0].startswith("_"):
+    if len(cells) != 5 or cells[0].startswith("_"):
         return False
     if any(character.isspace() for character in cells[0]):
         return False
     return not all(_SEP_CELL.fullmatch(cell) for cell in cells)
+
+
+def _resumed_row(rows: list, lines: list[str]) -> int | None:
+    """The number of the first row of a table that resumes the claims table
+    right after a line typed inside it, or None.
+
+    ``rows`` is what `_table_rows` yielded for ``lines``. The claims table
+    ends at its last row. When the line after a row is neither a row nor
+    blank, it was typed inside the table: a note, a conflict marker. A table
+    row on the very next line is the table continuing after that line, and
+    the strict reader counts none of its rows, whatever their cells hold:
+    four, six, no owner, no scope. No shape can be recognised there. The
+    Lanes table may follow the claims table; its header is not a resumed
+    row.
+    """
+    for row, following in zip(rows, rows[1:]):
+        if (not row[2] or following[2] or following[1][0].lower() == "lane"
+                or following[0] != row[0] + 2):
+            continue
+        typed = lines[row[0]].strip()
+        # The line between the two rows. A Lane header is a row of its own
+        # table: the Lanes table may follow the claims table directly.
+        if typed and not typed.startswith("|"):
+            return following[0]
+    return None
+
+
+def _edited_header_number(lines: list[str]) -> int | None:
+    """The number of a claims header whose spelling was edited, or None.
+
+    The strict reader finds the claims table by the exact spelling of its
+    header cell. A space typed into that cell leaves every row of the table
+    outside the recognised table, and a row of four or six cells there has
+    no shape the content check can recognise.
+    """
+    for number, line in enumerate(lines, 1):
+        stripped = line.strip()
+        if not stripped.startswith("|"):
+            continue
+        first = _split_row(stripped)[0]
+        if first.lower() != "chunk/wo" and _name(first) == "chunkwo":
+            return number
+    return None
 
 
 def claims_table_defects(text: str,
@@ -196,11 +293,22 @@ def claims_table_defects(text: str,
     This check tells the two apart. It only reports; the caller decides what
     to do with a report.
 
+    A row outside the table is reported by its shape (five cells and a task
+    id), wherever it lies. A row of another shape is reported by its place:
+    a table that resumes the claims table right after a line typed inside
+    it, and a table under a claims header whose spelling was edited.
+
     ``table`` names the table in the report: the accepted line's by default,
     or ``"the checkout's claims table"`` for a reader of the working copy.
+
+    A claims header of another width is reported too. The writer, the entry
+    gate and the hook read the table strictly before they call this, and the
+    strict reader refuses such a header first, so they do not see that
+    report. It is here for a caller that comes without the strict read.
     """
     defects: list[str] = []
-    for number, line in enumerate(text.splitlines(), 1):
+    lines = text.splitlines()
+    for number, line in enumerate(lines, 1):
         stripped = line.strip()
         if stripped.startswith("<<<<<<< ") or stripped.startswith(">>>>>>> "):
             defects.append(f"{table} carries a merge-conflict marker at line {number}")
@@ -217,6 +325,16 @@ def claims_table_defects(text: str,
         defects.append(
             f"{len(outside)} claim-shaped row(s) in {table} lie "
             f"outside a recognised claims table (first at line {outside[0]})")
+    resumed = _resumed_row(rows, lines)
+    if resumed is not None:
+        defects.append(
+            f"{table} resumes at line {resumed} after a line typed inside it; "
+            "the rows there are not read")
+    edited = _edited_header_number(lines)
+    if edited is not None:
+        defects.append(
+            f"{table} has a claims header at line {edited} that is not spelled "
+            "`Chunk/WO`; the rows under it are not read")
     return defects
 
 
