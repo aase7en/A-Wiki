@@ -214,6 +214,7 @@ def test_a_claims_table_of_four_columns_is_read(tmp_path):
 @pytest.mark.parametrize("header", [
     "| Chunk/WO | Agent | Claimed | Status |\n|---|---|---|---|\n",   # the scope is not named
     "| Chunk/WO | Owner | Claimed | Scope |\n|---|---|---|---|\n",     # the agent is not named
+    "| Chunk/WO | Agent | Updated | Scope |\n|---|---|---|---|\n",     # the date is not named
 ])
 def test_a_claims_header_of_four_cells_must_name_its_columns(tmp_path, header):
     """With four cells the readers can take the scope from the fourth cell
@@ -279,6 +280,22 @@ def test_the_lanes_table_may_follow_the_claims_table():
              "| A | ui | docs/** | tests/** |\n")
     assert state.claims_table_defects(HEADER + ROW + lanes) == []
     assert state.claims_table_defects(HEADER + ROW + "\n" + lanes) == []
+
+
+def test_a_lanes_header_after_a_line_of_text_is_not_a_resumed_row():
+    """The Lanes table has a header of its own. Behind one line of text (a
+    heading, say) that header is not a table that resumes the claims table:
+    no claim is written under a first cell `Lane`. It makes a difference
+    only when the separator under that header does not match it, so that
+    the header stands as a row on its own. Reported as resumed, it would
+    have made the table unevaluable, and every edit in the repository
+    denied, for a typo in the Lanes table."""
+    lanes = ("| Lane | theme | owns | never |\n|---|---|---|---|\n"
+             "| A | ui | docs/** | tests/** |\n")
+    broken = ("| Lane | theme | owns | never |\n|---|---|---|\n"
+              "| A | ui | docs/** | tests/** |\n")
+    assert state.claims_table_defects(HEADER + ROW + "### Lanes\n" + lanes) == []
+    assert state.claims_table_defects(HEADER + ROW + "### Lanes\n" + broken) == []
 
 
 def test_a_claims_header_with_a_space_typed_into_it_is_reported():

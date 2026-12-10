@@ -50,3 +50,45 @@ def test_malformed_elsewhere_fails_closed(tmp_path):
     # unrelated narrow row: authority unevaluable -> never GO
     v = _gate(tmp_path, "| other | y | z |\n", "fresh-idea")
     assert v["verdict"] != "GO", v
+
+
+# ------------------------------------------- review round 10, author-side, at e6cb9f417
+
+
+def _repository(tmp_path: Path, committed: str, working: str = "") -> Path:
+    """A repository on `main` whose committed table ends with `committed`,
+    and whose working copy holds the empty table when `working` is empty."""
+    import subprocess
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+    (repo / "COLLAB.md").write_text(HEAD + committed, encoding="utf-8")
+    for args in (["add", "COLLAB.md"],
+                 ["-c", "user.email=n", "-c", "user.name=T", "commit", "-qm", "table"]):
+        subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+    (repo / "COLLAB.md").write_text(HEAD + working, encoding="utf-8")
+    return repo
+
+
+def test_gate_refuses_when_the_accepted_line_cannot_be_evaluated(tmp_path):
+    """The writer and the hook read the claims of the accepted line as well
+    as the checkout's. An accepted line that could not be evaluated made
+    both refuse, and the gate gave GO on the checkout alone: an agent was
+    sent to start work in which every claim would be refused and every edit
+    denied. The gate reads the accepted line by the same reader."""
+    repo = _repository(tmp_path, "<<<<<<< HEAD\n| T-A | zcode | 2026-12-02 | b/** | main |\n")
+    v = entry_gate(repo_root=repo, topic="fresh-idea", agent="codex")
+    assert v["verdict"] == "NO-GO", v
+    assert v["checks"]["collab_read"] is False, v
+    assert v["conflicts"] == [], v  # never claim a conflict it could not evaluate
+
+
+def test_gate_counts_a_claim_published_on_the_accepted_line(tmp_path):
+    """A claim published on the accepted line conflicts in a checkout whose
+    table predates it as well. The gate read the checkout's table only."""
+    repo = _repository(tmp_path, "| fresh-idea | zcode | 2026-12-02 | b/** | main |\n")
+    v = entry_gate(repo_root=repo, topic="fresh-idea", agent="codex")
+    assert v["verdict"] == "NO-GO", v
+    assert any("fresh-idea" in conflict for conflict in v["conflicts"]), v
+    v = entry_gate(repo_root=repo, topic="another-idea", agent="codex")
+    assert v["verdict"] == "GO", v

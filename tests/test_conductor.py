@@ -1340,6 +1340,26 @@ def _clone_with_a_published_tracking_ref(path, shape="packed", row=None):
     return clone
 
 
+def _link_put_on_the_way(clone, place, away):
+    """K18, in a clone made by `_clone_with_a_published_tracking_ref`: a
+    symbolic link where git creates none, at `place` under `.git` (a
+    directory on the way to the tracking ref, or the `packed-refs` file),
+    pointed at `away`, a directory that must not exist yet and holds a store
+    without the fetched tip. One definition for K18 and for its hook twin in
+    tests/test_check_agent_claim_strict.py."""
+    import shutil
+    git = clone / ".git"
+    away.mkdir()
+    if place == "packed-refs":
+        shutil.copy(git / "packed-refs", away / "packed-refs")
+        (git / "refs" / "remotes" / "origin" / "main").unlink()
+        (git / "packed-refs").unlink()
+        (git / "packed-refs").symlink_to(away / "packed-refs")
+    else:
+        shutil.rmtree(git / place)
+        (git / place).symlink_to(away, target_is_directory=True)
+
+
 class TestSharedWorktreeScenarios:
     """#102 A1 scenarios the V3.3 candidate does not exercise, driven through
     REAL linked Git worktrees of one repository, and through real clones of a
@@ -2196,9 +2216,16 @@ class TestSharedWorktreeScenarios:
                             branch="feature/other")
         assert (other / "COLLAB.md").read_bytes() == before
 
-        # Not tighter than that: the owner's own published row is still theirs.
-        assert self._claim(other, topic="T-A", agent="ZCode", scope="scripts/**",
-                           branch="feature/other")["claimed"] is True
+        # Not tighter than that: the owner is not refused as another owner
+        # is. The request is measured against the published row itself
+        # (K25). Under another branch it is refused by the row's own rule:
+        # it was granted, and a second row with the id was written. In the
+        # checkout that holds the row the owner re-claims as before.
+        with pytest.raises(ClaimConflict, match="'T-A' branch mismatch: durable='main'"):
+            self._claim(other, topic="T-A", agent="ZCode", scope="scripts/**",
+                        branch="feature/other")
+        assert (other / "COLLAB.md").read_bytes() == before
+        assert self._claim(root, topic="T-A", agent="ZCode", scope="scripts/**")["claimed"] is True
 
     def test_k3_another_spelling_of_the_accepted_branch_is_not_that_branch(
             self, tmp_path):
@@ -2577,9 +2604,19 @@ class TestSharedWorktreeScenarios:
         assert resumed["claimed"] is True and resumed["branch"] == "main"
         with pytest.raises(ClaimConflict, match="records no branch"):
             self._claim(other, topic="T-A", agent="zcode", scope="scripts/**", branch="<branch>")
-        with pytest.raises(ClaimConflict):
+        # The branch asked for is verified in the row's place, as a new
+        # claim's is: it must exist in this repository, and this checkout
+        # must be on it.
+        _run_git(other, "branch", "feature/exists")
+        with pytest.raises(ClaimConflict, match="branch ref unresolved: 'feature/elsewhere'"):
             self._claim(other, topic="T-A", agent="zcode", scope="scripts/**",
                         branch="feature/elsewhere")
+        with pytest.raises(ClaimConflict,
+                           match="checkout branch mismatch: checkout='main', durable='feature/exists'"):
+            self._claim(other, topic="T-A", agent="zcode", scope="scripts/**",
+                        branch="feature/exists")
+        # The row records no branch still: it is not rewritten.
+        assert (other / "COLLAB.md").read_text(encoding="utf-8") == self.FOUR + typed
 
     @pytest.mark.parametrize("place", ["refs/remotes/origin", "refs/remotes", "packed-refs"])
     def test_k18_a_symbolic_link_on_the_way_to_a_ref_is_not_followed(self, tmp_path, place):
@@ -2589,20 +2626,9 @@ class TestSharedWorktreeScenarios:
         Pointed at a store without the fetched tip, it decided what the
         listing showed: the older packed commit was served, which has no
         published row, and the writer granted the published scope."""
-        import shutil
         from conductor.bridge import ClaimConflict, _authority_claims
         clone = _clone_with_a_published_tracking_ref(tmp_path / "clone", "packed")
-        git = clone / ".git"
-        away = tmp_path / "away"
-        away.mkdir()
-        if place == "packed-refs":
-            shutil.copy(git / "packed-refs", away / "packed-refs")
-            (git / "refs" / "remotes" / "origin" / "main").unlink()
-            (git / "packed-refs").unlink()
-            (git / "packed-refs").symlink_to(away / "packed-refs")
-        else:
-            shutil.rmtree(git / place)
-            (git / place).symlink_to(away, target_is_directory=True)
+        _link_put_on_the_way(clone, place, tmp_path / "away")
 
         for view in (dict(), dict(table_absent_ok=True)):       # writer, hook
             with pytest.raises(ClaimConflict, match="symbolic link"):
@@ -2713,3 +2739,163 @@ class TestSharedWorktreeScenarios:
         assert "T-A" not in (lone / "COLLAB.md").read_text(encoding="utf-8")
         # The branch this checkout is on is found as usual.
         assert self._claim(lone, topic="T-A", agent="zcode", scope="scripts/**")["claimed"] is True
+
+    # ---- round 10, measured by the author at e6cb9f417 on the reading notes
+    # two reviewers left. K22 to K24 are rules of the writer that the hook
+    # reads as well; K25 and K26 are rules of the writer and of the entry
+    # gate. The states of K22 to K24 are proven again through the real hook
+    # script in tests/test_check_agent_claim_strict.py.
+
+    @pytest.mark.parametrize("composed, decomposed", [
+        ("caf\u00e9", "cafe\u0301"),
+        ("\uac00", "\u1100\u1161"),     # a Hangul syllable, one character or two
+    ])
+    def test_k22_a_path_typed_in_another_unicode_form_is_inside_the_scope(
+            self, tmp_path, composed, decomposed):
+        """A name can be typed composed or decomposed, and both name one
+        file on macOS. The writer's rule compared a scope with a path as
+        typed, so the two forms were two names: beside a live claim on the
+        composed spelling of a directory, a claim on the decomposed spelling
+        of the same files was granted. The forms are unified before the
+        comparison, here and in the hook, which reads this rule."""
+        import unicodedata
+        from conductor.bridge import ClaimConflict, _scope_pattern
+        assert composed != decomposed
+        assert unicodedata.normalize("NFC", composed) == unicodedata.normalize("NFC", decomposed)
+        assert _scope_pattern(f"docs/{decomposed}/x.md") == _scope_pattern(f"docs/{composed}/x.md")
+        for live, asked, name in ((composed, decomposed, "live-composed"),
+                                  (decomposed, composed, "live-decomposed")):
+            lone = self._repo_with_committed_table(
+                tmp_path / name,
+                self.HEAD + f"| T-A | zcode | 2026-12-02 | docs/{live}/** | main |\n")
+            with pytest.raises(ClaimConflict, match="scope overlaps live claim 'T-A'"):
+                self._claim(lone, topic="T-B", agent="other_agent", scope=f"docs/{asked}/x.md")
+            assert "T-B" not in (lone / "COLLAB.md").read_text(encoding="utf-8")
+            assert self._claim(lone, topic="T-B", agent="other_agent",
+                               scope="docs/other/**")["claimed"] is True
+
+    def test_k23_a_scope_written_as_markdown_is_not_a_claim(self, tmp_path):
+        """A scope cell is a path as the repository spells it. Written as
+        Markdown, in backticks or in quotes, it matched no file: the claim
+        looked published and protected nothing, and a claim on the files it
+        meant was granted beside it. The writer refuses to publish such a
+        scope, and refuses beside a live claim that carries one: the two
+        cannot be proven apart."""
+        from conductor.bridge import ClaimConflict
+        lone = self._repo_with_committed_table(
+            tmp_path / "lone", self.HEAD + "| T-A | zcode | 2026-12-02 | `scripts/**` | main |\n")
+        with pytest.raises(ClaimConflict, match="cannot prove disjoint"):
+            self._claim(lone, topic="T-B", agent="other_agent", scope="scripts/x.py")
+        assert "T-B" not in (lone / "COLLAB.md").read_text(encoding="utf-8")
+
+        fresh = self._repo_with_committed_table(tmp_path / "fresh", self.HEAD)
+        for scope in ("`scripts/**`", "scripts/`x`.py", "'scripts/**'", '"scripts/**"'):
+            # Refused before anything is read, in the words of the rule. The
+            # scope fence refuses such a scope again, in its own words.
+            with pytest.raises(ClaimConflict,
+                               match="^a scope item is a path, not Markdown and not a quoted string: "):
+                self._claim(fresh, topic="T-B", agent="zcode", scope=scope)
+        assert "T-B" not in (fresh / "COLLAB.md").read_text(encoding="utf-8")
+
+    def test_k24_a_scope_that_passes_through_a_symbolic_link_is_not_a_claim(self, tmp_path):
+        """A directory of this repository is often named through a symbolic
+        link (`.codex/hooks` is one). A scope spelled that way matched
+        nothing: the hook compares the path of an edit as the filesystem
+        resolves it. The claim protected nothing, and a claim on the
+        directory the link leads to was granted beside it. Such a scope
+        cannot be compared. The writer refuses to publish it and refuses
+        beside a live claim that carries one, and says which link it is."""
+        from conductor.bridge import ClaimConflict
+        lone = self._repo_with_committed_table(
+            tmp_path / "lone", self.HEAD + "| T-A | zcode | 2026-12-02 | link/** | main |\n")
+        (lone / "real").mkdir()
+        (lone / "link").symlink_to("real")
+        with pytest.raises(ClaimConflict, match="cannot prove disjoint") as refused:
+            self._claim(lone, topic="T-B", agent="other_agent", scope="real/**")
+        assert "symbolic link" in str(refused.value) and "link" in str(refused.value)
+        assert "T-B" not in (lone / "COLLAB.md").read_text(encoding="utf-8")
+
+        fresh = self._repo_with_committed_table(tmp_path / "fresh", self.HEAD)
+        (fresh / "real").mkdir()
+        (fresh / "link").symlink_to("real")
+        (fresh / "plain").mkdir()
+        with pytest.raises(ClaimConflict, match="cannot be checked safely") as refused:
+            self._claim(fresh, topic="T-B", agent="zcode", scope="docs/**; link/**")
+        assert "symbolic link" in str(refused.value), refused.value
+        # A path that is not a link, and one whose directory does not exist yet, are scopes as any other.
+        assert self._claim(fresh, topic="T-B", agent="zcode",
+                           scope="plain/**; real/**; new-directory/**")["claimed"] is True
+
+    def test_k25_the_requesters_own_row_is_not_written_again_in_a_stale_checkout(self, tmp_path):
+        """A rule of the writer, as M2 and M3. The scope and the branch of a
+        row are compared with the rows of the checkout's table. The
+        requester's own row was published on the accepted line and this
+        checkout's table predates it: the writer found no row of that id,
+        took the request for a new claim, and wrote a second row with the
+        id, under another scope and on another branch. Nothing is written
+        now: the checkout is brought up to date first."""
+        import subprocess
+        from conductor.bridge import ClaimConflict
+        root, other = self._shared_repo(tmp_path)
+        assert self._claim(root, topic="T-A", agent="zcode", scope="scripts/**")["claimed"] is True
+        for args in (["add", "COLLAB.md"], ["commit", "-m", "publish T-A"]):
+            subprocess.run(["git", *args], cwd=root, check=True, capture_output=True)
+        published = (root / "COLLAB.md").read_bytes()
+        before = (other / "COLLAB.md").read_bytes()
+        assert "T-A" not in (other / "COLLAB.md").read_text(encoding="utf-8")
+
+        # Another scope under the id: refused by the row's own rule (M2),
+        # which was not reached, for the checkout holds no row to compare.
+        with pytest.raises(ClaimConflict, match="'T-A' scope mismatch"):
+            self._claim(other, topic="T-A", agent="zcode", scope="docs/**", branch="feature/other")
+        assert (other / "COLLAB.md").read_bytes() == before
+
+        # The row's own scope and branch, in a checkout whose table predates
+        # the row: nothing is written until the checkout holds it.
+        seed = before
+        (root / "COLLAB.md").write_bytes(seed)
+        with pytest.raises(ClaimConflict, match="'T-A' is published on the accepted line"):
+            self._claim(root, topic="T-A", agent="zcode", scope="scripts/**")
+        assert (root / "COLLAB.md").read_bytes() == seed
+        (root / "COLLAB.md").write_bytes(published)
+        assert self._claim(root, topic="T-A", agent="zcode", scope="scripts/**")["claimed"] is True
+
+        # Once the checkout holds the row, the request is refused by the rule
+        # it breaks, as M2 says.
+        subprocess.run(["git", "merge", "-q", "main"], cwd=other, check=True, capture_output=True)
+        with pytest.raises(ClaimConflict, match="'T-A' scope mismatch"):
+            self._claim(other, topic="T-A", agent="zcode", scope="docs/**", branch="feature/other")
+
+    def test_k26_the_other_git_processes_of_the_writer_and_the_gate_ask_this_repository(
+            self, tmp_path, monkeypatch):
+        """A rule of the writer and of the entry gate, as K21. The gate lists
+        the branches of the repository, the writer counts the generations of
+        a claim in its history, and the writer's lock is taken in its Git
+        common directory. Each asked git with the environment it inherited:
+        with `GIT_DIR` pointed at another repository, the branch list, the
+        generation and the lock followed it there."""
+        from conductor import bridge, state
+        from conductor.gate import entry_gate
+        lone = self._repo_with_committed_table(tmp_path / "lone", self.HEAD)
+        for n in range(3):
+            (lone / "COLLAB.md").write_text(
+                self.HEAD + f"| T-A | zcode | 2026-12-02 | scripts{n}/** | main |\n",
+                encoding="utf-8")
+            _run_git(lone, "commit", "-qam", "row")
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        _run_git(elsewhere, "init", "-b", "t-new-topic")
+        (elsewhere / "README.md").write_text("x\n", encoding="utf-8")
+        for args in (["add", "README.md"], ["commit", "-qm", "init"]):
+            _run_git(elsewhere, *args)
+        monkeypatch.setenv("GIT_DIR", str(elsewhere / ".git"))
+
+        assert state.list_branches(lone) == ["main"]
+        assert state.claim_generation(lone, "T-A") == 3
+        verdict = entry_gate(lone, topic="t-new-topic", agent="bob")
+        assert verdict["verdict"] == "GO", verdict
+        with bridge._claim_write_lock(lone):
+            assert (lone / ".git" / "awiki-claim-writer.lock").exists()
+        assert not (elsewhere / ".git" / "awiki-claim-writer.lock").exists()
+        # One environment for every git process of the package, defined once.
+        assert bridge._authority_git_env is state.git_environment

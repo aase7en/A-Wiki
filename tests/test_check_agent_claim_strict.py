@@ -15,11 +15,13 @@ import json
 import os
 import subprocess
 import sys
+import unicodedata
 from pathlib import Path
 
 import pytest
 
-from tests.test_conductor import _clone_with_a_published_tracking_ref
+from tests.test_conductor import (_clone_with_a_published_tracking_ref,
+                                  _link_put_on_the_way)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 HOOK = REPO_ROOT / "scripts" / "hooks" / "check_agent_claim.py"
@@ -914,16 +916,19 @@ def test_hook_reads_the_claims_once_per_edit(tmp_path, monkeypatch):
     assert len(started) == ordinary
 
 
+# ------------------------------------------ review round 8 (#102 A1, 18ad7b008)
+
+
 def test_hook_checks_a_relative_path_that_leaves_the_reported_workspace(tmp_path):
-    """A relative path is measured from the workspace the harness reports,
-    and with `..` it can leave that workspace. `../sibling/scripts/lib/foo.py`,
+    """A relative path is measured from the working directory the harness
+    reports, and with `..` it can leave it. `../sibling/scripts/lib/foo.py`,
     reported from one worktree, is an edit in a sibling worktree of the same
     repository. That path was matched as spelled against every scope, matched
     nothing, and the edit went through with neither a check nor a notice,
     while the same file as an absolute path was refused. An edit is governed
-    by the checkout it lands in, and the path is measured from the reported
-    workspace once, whatever way it takes out of it: `..`, or a symbolic
-    link inside the first worktree that points at the sibling."""
+    by the checkout it lands in, and the path is measured once, whatever way
+    it takes out of the workspace: `..`, or a symbolic link inside the first
+    worktree that points at the sibling."""
     repo = tmp_path / "main"
     _repo_with_published_row(repo)
     sibling = tmp_path / "sibling"
@@ -931,6 +936,10 @@ def test_hook_checks_a_relative_path_that_leaves_the_reported_workspace(tmp_path
     (sibling / "COLLAB.md").write_text(HEAD, encoding="utf-8")
     plain = tmp_path / "plain"
     plain.mkdir()
+    inside = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=plain,
+                            capture_output=True, text=True)
+    if inside.returncode == 0:
+        pytest.skip("the temporary directory lies inside a repository")
 
     r = _hook_in(repo, tmp_path, file_path="../sibling/scripts/lib/foo.py")
     assert r.returncode == 2, r.stderr
@@ -946,13 +955,11 @@ def test_hook_checks_a_relative_path_that_leaves_the_reported_workspace(tmp_path
     assert "COLLISION" not in r.stderr and "UNREADABLE" not in r.stderr, r.stderr
 
 
-# ------------------------------------------ review round 8 (#102 A1, 18ad7b008)
-
-
 def _template_with_a_claim() -> str:
     """The claims table of the tracked template, with one claim in the place
     of its placeholder row. The template is read from the repository, so the
-    test follows its header whatever it is edited to."""
+    test holds the table a repository adopted from it really has; the
+    assertions say what the test expects the template to install."""
     template = (REPO_ROOT / "templates" / "work-orders" / "COLLAB.md").read_text(encoding="utf-8")
     lines = template.splitlines(keepends=True)
     header = next(i for i, line in enumerate(lines) if line.startswith("| Chunk/WO |"))
@@ -991,20 +998,9 @@ def test_hook_fails_closed_when_a_symbolic_link_sits_on_the_way_to_the_accepted_
     decided what the listing showed: the older packed commit was served,
     which has no published row. An edit inside the published scope was
     allowed."""
-    import shutil
     clone = _clone_with_a_published_tracking_ref(
         tmp_path / "clone", "packed", row=HEAD + PUBLISHED)
-    git = clone / ".git"
-    away = tmp_path / "away"
-    away.mkdir()
-    if place == "packed-refs":
-        shutil.copy(git / "packed-refs", away / "packed-refs")
-        (git / "refs" / "remotes" / "origin" / "main").unlink()
-        (git / "packed-refs").unlink()
-        (git / "packed-refs").symlink_to(away / "packed-refs")
-    else:
-        shutil.rmtree(git / place)
-        (git / place).symlink_to(away, target_is_directory=True)
+    _link_put_on_the_way(clone, place, tmp_path / "away")
 
     r = _hook_in(clone, tmp_path)
     assert r.returncode == 2, r.stderr
@@ -1087,13 +1083,23 @@ def test_hook_measures_a_relative_path_from_a_directory_that_is_no_repository(tm
     assert "COLLISION" not in r.stderr and "UNREADABLE" not in r.stderr, r.stderr
 
 
-@pytest.mark.parametrize("scope", ["scripts/../scripts/lib/**", "", "/abs/**", "scripts/lib/**:x"])
+@pytest.mark.parametrize("scope", [
+    "scripts/../scripts/lib/**", "", "/abs/**", "scripts/lib/**:x",
+    "`scripts/lib/**`",    # written as Markdown
+    "link/**",             # through a symbolic link in the repository
+])
 def test_hook_denies_beside_a_live_claim_whose_scope_cannot_be_checked(tmp_path, scope):
     """The hook and the writer disagreed on a live claim whose scope is
     empty, absolute, or not a path the rule can compare. The writer refuses
     to publish beside it, because the two cannot be proven apart. The hook
     compared what it could, covered nothing, and allowed any edit, on a path
-    the claim may own. It denies the edit and names the cause."""
+    the claim may own. It denies the edit and names the cause.
+
+    A scope cannot be compared when it is written as Markdown, in backticks
+    (it matches no file, and a claim on the files it meant was granted
+    beside it), and when its path passes through a symbolic link of the
+    repository (the hook compares an edit's path as the filesystem resolves
+    it, so the claim protected nothing, not even under its own spelling)."""
     repo = tmp_path / "main"
     repo.mkdir()
     _git(repo, "init", "-b", "main")
@@ -1101,11 +1107,23 @@ def test_hook_denies_beside_a_live_claim_whose_scope_cannot_be_checked(tmp_path,
         HEAD + f"| TASK-58 | other_agent | 2026-09-27 | {scope} | main |\n", encoding="utf-8")
     _git(repo, "add", "COLLAB.md")
     _git(repo, "commit", "-qm", "publish")
+    if scope == "link/**":
+        (repo / "link").symlink_to("scripts/lib")
 
     r = _hook_in(repo, tmp_path, file_path="docs/README.md")
     assert r.returncode == 2, r.stderr
     assert "DURABLE CLAIM COLLISION" in r.stderr, r.stderr
     assert "cannot be proven outside this claim" in r.stderr, r.stderr
+    if scope == "link/**":
+        assert "symbolic link" in r.stderr, r.stderr
+        # The files under the link's own spelling are inside the claim too.
+        through = _hook_in(repo, tmp_path, file_path="link/foo.py")
+        assert through.returncode == 2, through.stderr
+    elif "`" in scope:
+        assert "not Markdown" in r.stderr, r.stderr
+        # The files the scope meant: denied, since the claim cannot be read.
+        meant = _hook_in(repo, tmp_path, file_path="scripts/lib/foo.py")
+        assert meant.returncode == 2, meant.stderr
 
     from conductor.bridge import ClaimConflict, add_claim
     with pytest.raises(ClaimConflict, match="cannot prove disjoint"):
@@ -1181,3 +1199,105 @@ def test_hook_checks_a_notebook_edit_by_the_file_it_names(tmp_path):
                  tool_input={"notebook_path": "docs/notes.ipynb"})
     assert r.returncode == 0, r.stderr
     assert "COLLISION" not in r.stderr and "UNREADABLE" not in r.stderr, r.stderr
+
+
+# ------------------------------------------------ review round 10, author-side, at e6cb9f417
+
+
+def test_hook_counts_a_relative_path_from_the_working_directory_the_payload_reports(tmp_path):
+    """A relative path is counted from the working directory the payload
+    reports: that is what a harness means by it, and Cline sends its
+    workspace root with paths relative to it. The hook counted the path from
+    the top level of that directory's repository instead. With `..` in it,
+    the path landed outside the repository for the hook and inside a
+    published scope for the tool, and the edit went through."""
+    repo = tmp_path / "main"
+    _repo_with_published_row(repo)
+    (repo / "work").mkdir()
+
+    r = _hook_in(repo, tmp_path, file_path="../scripts/lib/foo.py",
+                 payload_cwd=str(repo / "work"))
+    assert r.returncode == 2, r.stderr
+    assert "DURABLE CLAIM COLLISION" in r.stderr and "other_agent" in r.stderr, r.stderr
+    # From the top level the same spelling leaves the repository, for a
+    # place no claim holds.
+    r = _hook_in(repo, tmp_path, file_path="../notes/x.md")
+    assert r.returncode == 0, r.stderr
+    assert "COLLISION" not in r.stderr, r.stderr
+    # From the subdirectory a path without `..` lands in the subdirectory.
+    r = _hook_in(repo, tmp_path, file_path="notes/x.md", payload_cwd=str(repo / "work"))
+    assert r.returncode == 0, r.stderr
+    assert "COLLISION" not in r.stderr, r.stderr
+
+
+@pytest.mark.parametrize("composed, decomposed", [
+    ("caf\u00e9", "cafe\u0301"),
+    ("\uac00", "\u1100\u1161"),     # a Hangul syllable, one character or two
+])
+def test_hook_covers_a_path_typed_in_another_unicode_form(tmp_path, composed, decomposed):
+    """A name can be typed composed or decomposed, and both name one file
+    on macOS. The hook compared a path with a scope as typed, so a path in
+    the other form matched no scope, and an edit inside the published scope
+    went through. The forms are unified before the comparison, by the
+    writer's own rule, so the two agree whichever form a row was typed in."""
+    assert composed != decomposed
+    assert unicodedata.normalize("NFC", composed) == unicodedata.normalize("NFC", decomposed)
+    for scope_form, path_form in ((composed, decomposed), (decomposed, composed)):
+        repo = tmp_path / ("main" if scope_form == composed else "other")
+        repo.mkdir()
+        _git(repo, "init", "-b", "main")
+        (repo / "COLLAB.md").write_text(
+            HEAD + f"| TASK-58 | other_agent | 2026-09-27 | docs/{scope_form}/** | main |\n",
+            encoding="utf-8")
+        _git(repo, "add", "COLLAB.md")
+        _git(repo, "commit", "-qm", "publish")
+
+        r = _hook_in(repo, tmp_path, file_path=f"docs/{path_form}/x.md")
+        assert r.returncode == 2, (scope_form, r.stderr)
+        assert "DURABLE CLAIM COLLISION" in r.stderr, r.stderr
+        r = _hook_in(repo, tmp_path, file_path=f"docs/{scope_form}/x.md")
+        assert r.returncode == 2, (scope_form, r.stderr)
+
+
+def test_hook_denies_an_edit_whose_path_it_cannot_evaluate(tmp_path):
+    """A path the hook cannot evaluate is denied, with the reason. A NUL
+    byte in it raised out of the hook: exit 1, which is neither the code
+    that allows an edit nor the code that denies one."""
+    repo = tmp_path / "main"
+    _repo_with_published_row(repo)
+
+    r = _hook_in(repo, tmp_path, file_path="docs/a\x00b.md")
+    assert r.returncode == 2, (r.returncode, r.stderr)
+    assert "EDIT_PATH_UNREADABLE" in r.stderr, r.stderr
+    assert "Traceback" not in r.stderr, r.stderr
+
+
+def test_hook_governs_a_nested_repository_by_the_worktree_reported(tmp_path):
+    """A nested Git repository inside the worktree the payload reports is no
+    boundary of its own for an edit reported from that worktree: the file is
+    governed by the worktree's claims. Taken as a boundary, the edit would
+    have been evaluated against the nested repository's table, which holds
+    no claim, and allowed inside a published scope. The nested repository
+    is a boundary when it is the working directory the payload reports:
+    then its own table, which holds no claim here, is what governs."""
+    repo = tmp_path / "main"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    (repo / "COLLAB.md").write_text(
+        HEAD + "| TASK-58 | other_agent | 2026-09-27 | vendor/** | main |\n", encoding="utf-8")
+    _git(repo, "add", "COLLAB.md")
+    _git(repo, "commit", "-qm", "publish")
+    (repo / "COLLAB.md").write_text(HEAD, encoding="utf-8")
+    nested = repo / "vendor" / "tool"
+    nested.mkdir(parents=True)
+    _git(nested, "init", "-b", "main")
+
+    r = _hook_in(repo, tmp_path, file_path="vendor/tool/x.py")
+    assert r.returncode == 2, r.stderr
+    assert "DURABLE CLAIM COLLISION" in r.stderr and "other_agent" in r.stderr, r.stderr
+    r = _hook_in(repo, tmp_path, file_path="docs/README.md")
+    assert r.returncode == 0, r.stderr
+    assert "COLLISION" not in r.stderr, r.stderr
+    r = _hook_in(nested, tmp_path, file_path="x.py", payload_cwd=str(nested))
+    assert r.returncode == 0, r.stderr
+    assert "COLLISION" not in r.stderr, r.stderr

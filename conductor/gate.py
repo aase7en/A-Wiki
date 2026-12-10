@@ -1,9 +1,9 @@
 """Entry gate — the continuity gate as a machine verdict (read-only).
 
 GO/NO-GO before an agent starts a topic:
-  1. COLLAB.md readable?                      -> collab_read
-  2. topic conflicts a live claim/branch?     -> no_conflict (+ conflicts[])
-  3. a claim row is suggested for the agent   -> claim_row (best-effort)
+   1. claims readable, in the checkout and on the accepted line? -> collab_read
+   2. topic conflicts a live claim/branch?     -> no_conflict (+ conflicts[])
+   3. a claim row is suggested for the agent   -> claim_row (best-effort)
 """
 from __future__ import annotations
 
@@ -44,6 +44,21 @@ def entry_gate(repo_root: Path | None = None, topic: str = "",
         else:
             claims = live_claims(claims)
             collab_ok = not defects
+    if collab_ok:
+        # The accepted line, by the reader of the writer and of the hook: a
+        # claim is effective once it is committed there, so a published
+        # claim conflicts in a checkout whose table predates it as well. An
+        # accepted line that cannot be evaluated is a NO-GO. The writer and
+        # the hook refused on it while this gate gave GO on the checkout
+        # alone, and an agent was sent to start work in which every claim
+        # would be refused and every edit denied. A repository with no
+        # accepted line, and a directory that is no repository, carry
+        # nothing published: that is not an error.
+        try:
+            from .bridge import _authority_claims
+            claims += _authority_claims(root, table_absent_ok=True)
+        except Exception:
+            collab_ok = False
     branches = list_branches(root)
 
     topic_slug = _slug(topic)
@@ -52,8 +67,10 @@ def entry_gate(repo_root: Path | None = None, topic: str = "",
         hay = " ".join([c["chunk"], c["branch"], c["scope"]]).lower()
         if topic_slug and (topic_slug in hay.replace("|", "-") or
                            topic.lower() in hay):
-            conflicts.append(f"{c['chunk']} (agent={c['agent'] or '?'}, "
-                             f"branch={c['branch'] or '?'})")
+            conflict = f"{c['chunk']} (agent={c['agent'] or '?'}, branch={c['branch'] or '?'})"
+            # A row the checkout and the accepted line both hold is named once.
+            if conflict not in conflicts:
+                conflicts.append(conflict)
     for b in branches:
         if topic_slug and topic_slug in b.lower():
             conflicts.append(f"branch:{b}")

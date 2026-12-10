@@ -6,6 +6,7 @@ snapshot others (gate/CLI) reason over.
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -119,7 +120,9 @@ def _row_widths(width: int) -> tuple[int, ...]:
 
 
 def _expected_cells(width: int) -> str:
-    return "4 or 5" if width == 4 else "5"
+    """What a row under a claims header of ``width`` cells may have, as a
+    message says it (`_row_widths`)."""
+    return " or ".join(str(cells) for cells in _row_widths(width))
 
 
 def _table_rows(text: str):
@@ -127,10 +130,10 @@ def _table_rows(text: str):
 
     ``width`` is the width of the claims table the row is taken to belong
     to, and 0 when the row is not under a recognised claims header: a row
-    counts as a claim only under a claims header, with the header's width,
-    and before the first line that is not a table row. The readers of this
-    module share this one walk, so none of them can disagree with another
-    about where the table ends.
+    counts as a claim only under a claims header, with one of the widths
+    that header allows (`_row_widths`), and before the first line that is
+    not a table row. The readers of this module share this one walk, so none
+    of them can disagree with another about where the table ends.
 
     A claims header has exactly five columns, or four that name the agent,
     the date and the scope (`_claims_header_width`). Every reader takes the
@@ -162,7 +165,7 @@ def _table_rows(text: str):
             # A different table needs a matching separator, not just a Lane cell.
             separator = lines[number].strip() if number < len(lines) else ""
             if separator.startswith("|") and separator.endswith("|"):
-                separator_cells = [cell.strip() for cell in separator[1:-1].split("|")]
+                separator_cells = _split_row(separator)
                 if len(separator_cells) == len(cells) and all(
                         _SEP_CELL.fullmatch(cell) for cell in separator_cells):
                     width = 0
@@ -342,11 +345,38 @@ def _scope_items(raw: str) -> list[str]:
     return [part.strip() for part in re.split(r"[;,]", raw) if part.strip()]
 
 
+#: Environment variables that move a Git command to another repository, make
+#: it read this one through another object store, or change which repository
+#: is found from a directory that is not one. Every git process of this
+#: package must describe the repository at the given root and nothing else,
+#: so a child git process inherits none of them. Three of them were shown to
+#: move the authority read when inherited (GIT_DIR, GIT_COMMON_DIR,
+#: GIT_OBJECT_DIRECTORY; S1o, K9), and GIT_DIR moved the branch checks of
+#: the writer (K21), the branch list of the entry gate, the generation of a
+#: claim and the place of the writer's lock (K26). The others are removed on
+#: the same principle: no value was found that makes them matter.
+GIT_REDIRECTS = frozenset({
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE",
+    "GIT_REPLACE_REF_BASE", "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM", "GIT_PREFIX", "GIT_IMPLICIT_WORK_TREE",
+})
+
+
+def git_environment() -> dict:
+    """The child-process environment of every git process of this package."""
+    env = {key: value for key, value in os.environ.items() if key not in GIT_REDIRECTS}
+    # A replace ref makes git serve another object in place of a committed
+    # one. What is committed is what is read.
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
+    return env
+
+
 def _git(repo_root: Path, *args: str) -> str:
     try:
         proc = subprocess.run(
             ["git", *args], cwd=str(repo_root), capture_output=True, text=True,
-            encoding="utf-8", errors="replace", timeout=15,
+            encoding="utf-8", errors="replace", timeout=15, env=git_environment(),
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise ClaimLookupError(f"GIT_UNAVAILABLE: {exc}") from None
@@ -546,10 +576,14 @@ def _read_canonical_claim(repo_root: Path | str, task_id: str, *, strict: bool) 
 
 
 def list_branches(repo_root: Path) -> list[str]:
+    """The branches of the repository at ``repo_root``, whatever git
+    variables the caller inherited (a `GIT_DIR` of another repository made
+    the entry gate look there)."""
     try:
         out = subprocess.run(
             ["git", "branch", "--format=%(refname:short)"],
             capture_output=True, text=True, timeout=15, cwd=str(repo_root),
+            env=git_environment(),
         )
     except (OSError, subprocess.SubprocessError):
         return []

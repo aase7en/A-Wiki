@@ -116,8 +116,21 @@ def _git_toplevel(start: Path) -> Path | None:
         return Path(proc.stdout.strip())
 
 
+def _reported_directory(data: dict) -> Path:
+    """The working directory the payload reports: the directory a relative
+    path is counted from."""
+    cwd = data.get("cwd") if isinstance(data, dict) else None
+    if not (isinstance(cwd, str) and cwd.strip()):
+        return REPO_ROOT
+    try:
+        return Path(cwd).resolve()
+    except (OSError, RuntimeError):
+        return Path(cwd)
+
+
 def _reported_workspace(data: dict) -> tuple[Path, bool]:
-    """The workspace the harness reports, and whether it is a Git worktree.
+    """The repository of the reported working directory, and whether it is
+    a Git worktree.
 
     The workspace is taken from the payload's working directory at its own
     repository boundary: the top level of the repository that directory is
@@ -129,10 +142,7 @@ def _reported_workspace(data: dict) -> tuple[Path, bool]:
     cwd = data.get("cwd") if isinstance(data, dict) else None
     if not (isinstance(cwd, str) and cwd.strip()):
         return REPO_ROOT, True
-    try:
-        start = Path(cwd).resolve()
-    except (OSError, RuntimeError):
-        start = Path(cwd)
+    start = _reported_directory(data)
     git_root = _git_toplevel(start)
     if git_root is not None:
         return git_root, True
@@ -294,8 +304,12 @@ def _relative_path(file_path: str, workspace_root: Path | str | None = None) -> 
 
     An edit lands on one path however it is spelled: absolute, or relative
     with `..` in it. Matching the spelling instead of the path matched
-    nothing, and the edit went through on a claimed scope. A path outside the
-    workspace is returned as spelled, for the caller to see.
+    nothing, and the edit went through on a claimed scope. A path that
+    cannot be made relative by resolving it is outside the workspace, or
+    the workspace is typed in another case than the path is: the filesystem
+    is asked about that (`_relative_in_another_case`). A path outside is
+    returned as spelled, and matches no scope, which is right: the claims
+    of this workspace do not reach it.
     """
     raw = (file_path or "").replace("\\", "/")
     root = Path(workspace_root) if workspace_root is not None else REPO_ROOT
@@ -311,37 +325,18 @@ def _relative_path(file_path: str, workspace_root: Path | str | None = None) -> 
     return raw[2:] if raw.startswith("./") else raw
 
 
-def _scope_problem(scope: str) -> str | None:
-    """Why the scopes of one live claim cannot be checked, or None.
-
-    The writer refuses to publish beside a live claim whose scope is empty
-    or is not a path it can compare
-    (`conductor.bridge._require_scope_disjoint`): the two cannot be proven
-    apart. The hook compared what it could and let the edit through, on a
-    scope the claim may own.
-    """
-    from conductor.bridge import _scope_pattern
-    from conductor.state import _scope_items
-
-    items = _scope_items(scope)
-    if not items:
-        return "the claim has no scope"
-    for item in items:
-        if _scope_pattern(item) is None:
-            return f"its scope {item!r} cannot be compared with a path"
-    return None
-
-
-def _scope_covers(scope: str, rel: str) -> bool:
+def _scope_covers(scope: str, rel: str, root: Path | None = None) -> bool:
     """Whether the scopes of one claim cover a path, by the writer's own
     rule.
 
-    The writer compares a scope with a path in lower case on both sides
-    (conductor.bridge._scope_pattern and _may_overlap). The hook compared
-    them as spelled, so a scope published as `Scripts/**` covered nothing
-    here, and the edit the writer refuses to grant was allowed through. A
-    scope that cannot be checked covers nothing here; `_scope_problem` names
-    it, and the caller refuses the edit on it.
+    The writer compares a scope with a path in lower case on both sides, in
+    one Unicode form (conductor.bridge._scope_pattern and _may_overlap). The
+    hook compared them as spelled, so a scope published as `Scripts/**`
+    covered nothing here, and the edit the writer refuses to grant was
+    allowed through. A scope that cannot be checked covers nothing here;
+    `_scope_problem` names it, and the caller refuses the edit on it. The
+    path arrives resolved; the scope items are asked about the repository
+    (`root`) as the writer asks.
     """
     from conductor.bridge import _may_overlap, _scope_pattern
     from conductor.state import _scope_items
@@ -350,20 +345,31 @@ def _scope_covers(scope: str, rel: str) -> bool:
     if path is None:
         return False
     return any(_may_overlap(path, pattern)
-               for pattern in map(_scope_pattern, _scope_items(scope))
+               for pattern in (_scope_pattern(item, root) for item in _scope_items(scope))
                if pattern is not None)
 
 
 def _durable_collision(file_path: str, agent: str, workspace_root: Path,
                        claims: list[dict]) -> dict | None:
     """The live claim of another owner, among the claims the caller read,
-    that covers this path, or whose scope cannot be checked."""
+    that covers this path, or whose scope cannot be checked.
+
+    The writer refuses to publish beside a live claim whose scope is empty,
+    absolute, written as Markdown, or passes through a symbolic link of the
+    repository: the two cannot be proven apart. The hook compared what it
+    could and let the edit through, on a scope the claim may own. It asks
+    the writer's own question now (`conductor.bridge._scope_problem`), with
+    the workspace for the repository, so the two cannot disagree.
+    """
+    from conductor.bridge import _scope_problem
+
     rel = _relative_path(file_path, workspace_root)
     for claim in claims:
         if claim.get("agent", "").strip().lower() == agent.strip().lower():
             continue
         scope = claim.get("scope", "")
-        if _scope_problem(scope) is not None or _scope_covers(scope, rel):
+        problem = _scope_problem(scope, workspace_root)
+        if problem is not None or _scope_covers(scope, rel, workspace_root):
             return claim
     return None
 
@@ -376,7 +382,7 @@ def _has_own_durable_claim(file_path: str, agent: str, workspace_root: Path,
     for claim in claims:
         if claim.get("agent", "").strip().lower() != agent.strip().lower():
             continue
-        if _scope_covers(claim.get("scope", ""), rel):
+        if _scope_covers(claim.get("scope", ""), rel, workspace_root):
             return True
     return False
 
@@ -412,10 +418,28 @@ def main() -> int:
         ac = None
 
     me = detect_agent()
-    reported, reported_is_repository = _reported_workspace(data)
-    landing = _landing_path(file_path, reported)
-    workspace_root = _workspace_for(landing, reported, reported_is_repository)
-    relative_path = _relative_path(landing, workspace_root)
+    try:
+        reported, reported_is_repository = _reported_workspace(data)
+        # A relative path is counted from the working directory the payload
+        # reports: that is what a harness means by it. It was counted from
+        # the top level of that directory's repository. With `..` in it, the
+        # path then landed outside the repository here and inside a
+        # published scope for the tool, and the edit went through.
+        landing = _landing_path(file_path, _reported_directory(data))
+        workspace_root = _workspace_for(landing, reported, reported_is_repository)
+        relative_path = _relative_path(landing, workspace_root)
+    except Exception as exc:
+        # A path this hook cannot evaluate: denied, with the reason. It
+        # raised out of the hook instead (a NUL byte in the path, say), and
+        # exit 1 is neither the code that allows an edit nor the code that
+        # denies one.
+        sys.stderr.write(
+            "🛑 EDIT_PATH_UNREADABLE — the path of this edit cannot be evaluated,\n"
+            "  so claim ownership cannot be evaluated either; failing closed.\n\n"
+            f"  file  : {file_path!r}\n"
+            f"  cause : {exc}\n"
+        )
+        return 2
 
     try:
         other = ac.collision(relative_path, agent=me) if ac is not None else None
@@ -447,7 +471,8 @@ def main() -> int:
         claims = _durable_claims(workspace_root)
         durable_other = _durable_collision(landing, me, workspace_root, claims)
         if durable_other:
-            problem = _scope_problem(durable_other.get("scope", ""))
+            from conductor.bridge import _scope_problem
+            problem = _scope_problem(durable_other.get("scope", ""), workspace_root)
             note = (f"  note        : {problem}, so the edit cannot be proven "
                     "outside this claim\n" if problem else "")
             sys.stderr.write(

@@ -16,13 +16,16 @@ import re
 import subprocess
 import sys
 import time
+import unicodedata
 from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
 
 from .gate import entry_gate
 from .state import (_DONE_MARKER, _SEP_CELL, _claims_header_width,
-                    _expected_cells, _row_widths, live_claims, parse_claims)
+                    _expected_cells, _row_widths, _split_row, live_claims,
+                    parse_claims)
+from .state import git_environment as _authority_git_env
 
 SCHEMA = "awiki-conductor/v1"
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -220,6 +223,13 @@ def _validate_claim_scope(scope: str, *, allow_placeholder: bool = False) -> str
         if "," in item:
             raise ClaimConflict(
                 f"scope item contains comma (reader splits on comma): {item!r}")
+        if any(mark in item for mark in "`'\""):
+            # A scope cell is a path as the repository spells it. Wrapped in
+            # backticks, as Markdown shows one, or in quotes, it would be
+            # published as written and match no file: a claim that protects
+            # nothing, beside which a claim on the files it means is granted.
+            raise ClaimConflict(
+                f"a scope item is a path, not Markdown and not a quoted string: {item!r}")
         normalized = item.replace("\\", "/")
         if (item.startswith(("/", "\\", "~")) or
                 re.match(r"^[A-Za-z]:[\\/]", item) or
@@ -235,7 +245,7 @@ def _claim_write_lock(repo_root: Path):
         proc = subprocess.run(
             ["git", "rev-parse", "--git-common-dir"], cwd=str(repo_root),
             capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=15,
+            timeout=15, env=_authority_git_env(),
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise ClaimConflict(f"claim writer lock unavailable: {exc}") from None
@@ -324,19 +334,73 @@ _SCOPE_META = re.compile(r"[*?\[]")
 
 
 def _cells(line: str) -> list[str]:
-    body = line.strip()
-    return [c.strip() for c in (body[1:-1] if body.endswith("|") else body[1:]).split("|")]
+    """The cells of one table row, read from a line that may still carry
+    its end. The splitting itself is `_split_row`, the readers' own."""
+    return _split_row(line.strip())
 
 
-def _scope_pattern(item: str) -> str | None:
-    """Slash/case-normalized fnmatch pattern for one scope item; None = unsafe/unknown."""
-    pat = item.strip().replace("\\", "/").lower()
+def _link_on_the_way(root: Path, spelled: str) -> str | None:
+    """The first symbolic link that a scope item passes through under
+    ``root``, or None.
+
+    Only the part before the first wildcard is a path that can be walked. A
+    directory of a repository is often named through a symbolic link
+    (`.codex/hooks` is one), and a scope spelled that way matches nothing:
+    the hook compares the path of an edit as the filesystem resolves it. The
+    claim protected nothing, not even under its own spelling, and a claim on
+    the directory the link leads to was granted beside it. Such a scope is
+    not one the writer can compare; it is refused, and the link is named.
+
+    Walked as spelled, not in lower case: on a filesystem that distinguishes
+    case the link exists under one spelling only.
+    """
+    marker = _SCOPE_META.search(spelled)
+    literal = spelled[:marker.start()] if marker else spelled
+    walked = Path(root)
+    for part in Path(literal).parts:
+        walked = walked / part
+        if walked.is_symlink():
+            return str(walked)
+    return None
+
+
+def _scope_reason(item: str, root: Path | None = None) -> str:
+    """Why one scope item cannot be compared with a path."""
+    if any(mark in item for mark in "`'\""):
+        return "a scope item is a path, not Markdown and not a quoted string"
+    link = _link_on_the_way(root, item) if root is not None else None
+    if link is not None:
+        return f"it passes through the symbolic link {link}; name the path the link leads to"
+    return "it is not a path that can be compared with a file"
+
+
+def _scope_pattern(item: str, root: Path | None = None) -> str | None:
+    """Slash, case and Unicode-normalized fnmatch pattern for one scope
+    item; None = unsafe/unknown.
+
+    A name can be typed composed or decomposed (`café` as one character or
+    as two) and both name one file on macOS. Compared as typed, the two were
+    two names, and beside a claim on one spelling of a directory a claim on
+    the same files under the other was granted. The item is unified to its
+    composed form first, here and wherever this rule is read.
+
+    With ``root`` the item is walked on disk: one that passes through a
+    symbolic link of the repository cannot be compared
+    (`_link_on_the_way`), and neither can one written as Markdown or in
+    quotes: it would match no file.
+    """
+    spelled = unicodedata.normalize("NFC", item.strip()).replace("\\", "/")
+    pat = spelled.lower()
     if not pat or pat[0] in "/~" or re.match(r"^[a-z]:", pat):
+        return None
+    if any(mark in pat for mark in "`'\""):
         return None
     if ":" in pat or any(ord(ch) < 32 or ord(ch) == 127 for ch in pat):
         return None
     if any(part in ("", ".", "..") or part.endswith((".", " "))
            for part in pat.split("/")):
+        return None
+    if root is not None and _link_on_the_way(root, spelled) is not None:
         return None
     return pat
 
@@ -367,8 +431,46 @@ def _may_overlap(a: str, b: str) -> bool:
     return False
 
 
+def _require_the_published_row(c: dict, topic: str, scope: str, branch: str) -> None:
+    """A request under the id of the requester's own row must match that
+    row (M2, M3): the scope asked for is its scope, and the branch asked
+    for is its branch. The row may lie in the checkout's table or only on
+    the accepted line; the rule is the same for both."""
+    if scope != "<scope>":
+        requested_scope = [part.strip() for part in scope.split(";") if part.strip()]
+        durable_scope = [part.strip() for part in c["scope"].split(";") if part.strip()]
+        if requested_scope != durable_scope:
+            raise ClaimConflict(
+                f"'{topic}' scope mismatch: durable={durable_scope!r}, "
+                f"requested={requested_scope!r}")
+    durable_branch = c["branch"].strip()
+    if durable_branch and branch != "<branch>" and branch.strip() != durable_branch:
+        raise ClaimConflict(
+            f"'{topic}' branch mismatch: durable={c['branch']!r}, requested={branch!r}")
+
+
+def _scope_problem(scope: str, root: Path | None = None) -> str | None:
+    """Why the scopes of one claim cannot be checked, or None.
+
+    A claim with no scope, or with an item `_scope_pattern` refuses, cannot
+    be proven apart from any other. The writer refuses to publish beside
+    such a live claim, and the hook denies the edit beside it. Both ask
+    here, so the two cannot disagree about which scope that is.
+    """
+    from .state import _scope_items
+
+    items = _scope_items(scope)
+    if not items:
+        return "the claim has no scope"
+    for item in items:
+        if _scope_pattern(item, root) is None:
+            return (f"the scope {item!r} cannot be compared with a path: "
+                    f"{_scope_reason(item, root)}")
+    return None
+
+
 def _require_scope_disjoint(root: Path, claims: list[dict], topic: str, scope: str,
-                            agent: str = "") -> None:
+                            agent: str = "") -> list[dict]:
     """Fail closed when scope may intersect any live claim (any owner, any task).
 
     Checks the current checkout AND the accepted line (see `_authority_claims`),
@@ -378,6 +480,9 @@ def _require_scope_disjoint(root: Path, claims: list[dict], topic: str, scope: s
     the OWNER matches. Whoever else published that id holds it, on any scope.
     So does an id that differs from it only by case: two claims that readers
     cannot tell apart.
+
+    Returns the live rows of the accepted line it read, for the caller's next
+    question about them.
     """
     from .state import _scope_items
     # Every row is checked, from the checkout AND the accepted line. Rows
@@ -385,13 +490,12 @@ def _require_scope_disjoint(root: Path, claims: list[dict], topic: str, scope: s
     # stale checkout must never hide the accepted line's wider, published scope.
     # Checking a row that is present in both twice is harmless; skipping one is
     # how an overlap gets granted.
-    claims = list(claims) + _authority_claims(root)
-    requested = []
-    for item in _scope_items(scope):
-        pat = _scope_pattern(item)
-        if pat is None:
-            raise ClaimConflict(f"scope item cannot be checked safely: {item!r}")
-        requested.append(pat)
+    published = _authority_claims(root)
+    claims = list(claims) + published
+    problem = _scope_problem(scope, root)
+    if problem is not None:
+        raise ClaimConflict(f"scope item cannot be checked safely: {problem}")
+    requested = [_scope_pattern(item, root) for item in _scope_items(scope)]
     for c in claims:
         chunk = c["chunk"].strip()
         if chunk != topic and chunk.lower() == topic.lower():
@@ -405,17 +509,16 @@ def _require_scope_disjoint(root: Path, claims: list[dict], topic: str, scope: s
             if agent and c["agent"].strip().lower() == agent.lower():
                 continue  # own row (idempotent)
             raise ClaimConflict(f"'{topic}' already claimed by {c['agent']!r}")
-        items = _scope_items(c["scope"])
-        if not items:
-            raise ClaimConflict(f"live claim {c['chunk']!r} has no scope; cannot prove disjoint")
-        for item in items:
-            pat = _scope_pattern(item)
-            if pat is None:
-                raise ClaimConflict(
-                    f"live claim {c['chunk']!r} has unrecognised scope {item!r}; cannot prove disjoint")
+        problem = _scope_problem(c["scope"], root)
+        if problem is not None:
+            raise ClaimConflict(
+                f"live claim {c['chunk']!r} cannot be checked: {problem}; cannot prove disjoint")
+        for item in _scope_items(c["scope"]):
+            pat = _scope_pattern(item, root)
             if any(_may_overlap(r, pat) for r in requested):
                 raise ClaimConflict(
                     f"scope overlaps live claim {c['chunk']!r} ({c['agent']}): {item!r}")
+    return published
 
 
 # Refs that may hold the accepted claims table, most authoritative first. A
@@ -426,30 +529,6 @@ _AUTHORITY_REFS = ("refs/remotes/origin/main", "refs/heads/main")
 
 #: The accepted ref resolves but carries no claims table at all.
 AUTHORITY_TABLE_ABSENT = "AUTHORITY_TABLE_ABSENT"
-
-#: Environment variables that move a Git command to another repository, make
-#: it read this one through another object store, or change which repository
-#: is found from a directory that is not one. The authority read must describe
-#: the repository at the given root and nothing else, so a child git process
-#: does not inherit them. Three of them were shown to move this read when
-#: inherited (GIT_DIR, GIT_COMMON_DIR, GIT_OBJECT_DIRECTORY; S1o, K9). The
-#: others are removed on the same principle: no value was found that makes
-#: them matter for this read.
-_GIT_REDIRECTS = frozenset({
-    "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
-    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE",
-    "GIT_REPLACE_REF_BASE", "GIT_CEILING_DIRECTORIES",
-    "GIT_DISCOVERY_ACROSS_FILESYSTEM", "GIT_PREFIX", "GIT_IMPLICIT_WORK_TREE",
-})
-
-
-def _authority_git_env() -> dict:
-    """The child-process environment for reading the accepted line."""
-    env = {key: value for key, value in os.environ.items() if key not in _GIT_REDIRECTS}
-    # A replace ref makes git serve another object in place of the accepted
-    # commit. The accepted line is what is committed.
-    env["GIT_NO_REPLACE_OBJECTS"] = "1"
-    return env
 
 
 def _repository_marker(root: Path) -> bool:
@@ -718,14 +797,17 @@ def _locate_claims_region(collab: Path):
     if defects:
         raise ClaimConflict(f"CLAIM_TABLE_UNAVAILABLE: {defects[0]}")
     lines = text.splitlines(keepends=True)
-    headers = [i for i, l in enumerate(lines)
-               if l.strip().startswith("|")
-               and _claims_header_width(_cells(l)) is not None]
+    headers = []
+    for number, line in enumerate(lines):
+        if not line.strip().startswith("|"):
+            continue
+        header = _claims_header_width(_cells(line))
+        if header is not None:
+            headers.append((number, header))
     if len(headers) != 1:
         raise ClaimConflict(f"CLAIM_TABLE_AMBIGUOUS: {len(headers)} claims headers, expected exactly 1")
-    h = headers[0]
-    width = _claims_header_width(_cells(lines[h]))
-    if width is None or h + 1 >= len(lines) or not lines[h + 1].strip().startswith("|"):
+    h, width = headers[0]
+    if h + 1 >= len(lines) or not lines[h + 1].strip().startswith("|"):
         raise ClaimConflict("CLAIM_TABLE_MALFORMED: claims header with separator required")
     sep = _cells(lines[h + 1])
     if len(sep) != width or not all(_SEP_CELL.fullmatch(c) for c in sep):
@@ -806,18 +888,9 @@ def _add_claim_unlocked(repo_root: Path | None = None, topic: str = "",
             continue
         if c["agent"].strip().lower() != agent.lower():
             raise ClaimConflict(f"'{topic}' already claimed by {c['agent']!r}")
-        if scope != "<scope>":
-            requested_scope = [part.strip() for part in scope.split(";") if part.strip()]
-            durable_scope = [part.strip() for part in c["scope"].split(";") if part.strip()]
-            if requested_scope != durable_scope:
-                raise ClaimConflict(
-                    f"'{topic}' scope mismatch: durable={durable_scope!r}, "
-                    f"requested={requested_scope!r}")
+        _require_the_published_row(c, topic, scope, branch)
         durable_branch = c["branch"].strip()
         if durable_branch:
-            if branch != "<branch>" and branch.strip() != durable_branch:
-                raise ClaimConflict(
-                    f"'{topic}' branch mismatch: durable={c['branch']!r}, requested={branch!r}")
             bound = durable_branch
         else:
             # A row of four cells records no branch (a claims table with
@@ -850,7 +923,21 @@ def _add_claim_unlocked(repo_root: Path | None = None, topic: str = "",
         raise ClaimConflict("new durable claim requires an exact branch")
     _require_branch_ref(root, branch)
     _require_checkout_branch(root, branch)
-    _require_scope_disjoint(root, claims, topic, scope, agent)  # fail closed before any write/mirror
+    published = _require_scope_disjoint(root, claims, topic, scope, agent)  # fail closed before any write/mirror
+    # The requester's own row is published, and this checkout's table
+    # predates it. The rows of the checkout are what a request under that id
+    # is compared with (M2, M3). Finding none, the request was taken for a
+    # new claim, and a second row with the id was written, under another
+    # scope and on another branch. The published row is measured as the
+    # checkout's would be, and nothing is written until the checkout holds
+    # it. A row of another owner was refused by the fence above.
+    own = [c for c in published if c["chunk"].strip() == topic]
+    for c in own:
+        _require_the_published_row(c, topic, scope, branch)
+    if own:
+        raise ClaimConflict(
+            f"'{topic}' is published on the accepted line and the table of this checkout "
+            "does not hold it; bring the checkout up to date before the claim is taken again")
     from .state import ClaimLookupError, require_complete_claim_history
     try:
         require_complete_claim_history(root)
