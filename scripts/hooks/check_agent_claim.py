@@ -266,8 +266,9 @@ def _workspace_for(file_path: str, workspace_root: Path,
     worktree. The edit is governed by the repository it lands in, so the
     workspace is then taken from the file. The same holds for a path inside
     a reported directory that is no repository: the checkout it lands in
-    holds the claims. A nested repository inside a reported worktree is no
-    boundary of its own: a path in it is governed by the worktree reported.
+    holds the claims. A repository inside a reported worktree adds its own
+    claims: the reported worktree governs the path and so does every
+    repository between it and the path (`_nested_workspaces`).
     """
     landing = Path(_landing_path(file_path, workspace_root))
     if workspace_is_repository and _inside(landing, workspace_root):
@@ -280,6 +281,59 @@ def _workspace_for(file_path: str, workspace_root: Path,
     except (OSError, RuntimeError, ValueError):
         pass
     return workspace_root
+
+
+def _nested_workspaces(file_path: str, outer: Path) -> list[Path]:
+    """The repositories inside ``outer`` that hold the landing, the nearest
+    first; none when the landing lies in no repository inside it.
+
+    A repository can sit inside another one (a vendor checkout, a
+    submodule), and inside that one again. Each keeps its own live claims
+    in its own COLLAB.md, and a path is governed by every repository it
+    lies in: the reported workspace reads its table for its own part, and
+    each repository between it and the path reads its own. The repositories
+    are found from the landing's directory up to ``outer`` by the `.git`
+    entry every checkout has (a directory, or a file for a submodule or a
+    worktree); ``outer`` itself is not returned. A directory on the way
+    that cannot be asked raises: which repositories hold the path is then
+    unknown, and unknown is no permission.
+    """
+    landing = Path(_landing_path(file_path, outer))
+    try:
+        if not _inside(landing, outer):
+            return []
+        current = _nearest_existing_directory(landing).resolve()
+        root = outer.resolve()
+        current.relative_to(root)
+    except (OSError, RuntimeError, ValueError):
+        return []
+    roots: list[Path] = []
+    while current != root:
+        try:
+            nested = (current / ".git").exists()
+        except OSError as exc:
+            raise DurableClaimsUnavailable(
+                f"the repository of the path cannot be determined: "
+                f"{current} cannot be asked: {exc}") from exc
+        if nested:
+            roots.append(current)
+        current = current.parent
+    return roots
+
+
+def _nested_collision(file_path: str, agent: str, outer: Path
+                      ) -> tuple[dict, str | None] | None:
+    """The first live claim of another owner among the repositories inside
+    ``outer`` that hold the path, the nearest repository first; None when
+    there is none. A table that cannot be read raises, as the workspace's
+    own table does."""
+    for root in _nested_workspaces(file_path, outer):
+        collision = _durable_collision(
+            file_path, agent, root, _durable_claims(root),
+            spelled=_spelled_relative_path(file_path, root))
+        if collision is not None:
+            return collision
+    return None
 
 
 def _relative_in_another_case(landing: Path, root: Path) -> str | None:
@@ -351,12 +405,20 @@ def _scope_covers(scope: str, rel: str, root: Path | None = None) -> bool:
     too, as the writer's overlap rule reads it. The path arrives resolved;
     the scope items are asked about the repository (`root`) as the writer
     asks.
+
+    A path outside the workspace is returned by `_relative_path` as
+    spelled; it matches no scope here. `fnmatch` lets `*` cross `/`, and a
+    path claim `*.py` matched an absolute outside path before this guard:
+    a false deny, no false grant.
     """
     from fnmatch import fnmatchcase
 
     from conductor.bridge import _scope_pattern
     from conductor.state import _scope_items
 
+    raw = rel.replace("\\", "/")
+    if os.path.isabs(raw) or raw == ".." or raw.startswith("../"):
+        return False
     literal = unicodedata.normalize("NFC", rel).casefold()
     if not literal or literal == ".":
         return False
@@ -558,6 +620,12 @@ def main() -> int:
         collision = _durable_collision(
             landing, me, workspace_root, claims,
             spelled=_spelled_relative_path(landing, workspace_root))
+        # A repository inside the workspace keeps its own live claims: a
+        # path in a vendor checkout or a submodule is governed by every
+        # repository it lies in. The outer table is asked first and each
+        # nested one next, the nearest first; a collision in any denies.
+        if collision is None:
+            collision = _nested_collision(landing, me, workspace_root)
         if collision is None and lexical_root != workspace_root:
             lexical_path = _spelled_relative_path(lexical, lexical_root)
             if lexical_path is not None:
@@ -565,6 +633,8 @@ def main() -> int:
                 collision = _durable_collision(
                     lexical, me, lexical_root, lexical_claims,
                     spelled=lexical_path)
+                if collision is None:
+                    collision = _nested_collision(lexical, me, lexical_root)
         if collision:
             durable_other, problem = collision
             note = (f"  note        : {problem}, so the edit cannot be proven "

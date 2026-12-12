@@ -1354,8 +1354,9 @@ def test_hook_covers_a_file_whose_name_the_scope_rule_refuses(tmp_path, name):
     published claim: a file was written into the claimed directory
     (security, P2, a regression of this PR; the hook used to deny by the
     spelling of the directory). The rule refuses the name, not the place.
-    The path is compared through a stand-in for those characters. A name
-    with a quote in it is compared as written."""
+    The path is matched as the literal name against each scope, in the
+    writer's one case and Unicode form. A name with a quote in it is
+    compared as written."""
     repo = tmp_path / "main"
     _repo_with_published_row(repo)
 
@@ -1480,8 +1481,8 @@ def test_the_lexical_path_is_measured_however_the_workspace_is_spelled(tmp_path)
 def test_a_root_level_name_that_begins_with_a_tilde_is_inside_a_claim_on_everything(tmp_path):
     """The writer refuses a scope item that starts with `~` (it is an
     absolute home path, not a name). A file of the repository may start
-    with it: `~x` at the root is inside a claim of `**`, and the stand-in
-    left the rule's refusal to read it as outside."""
+    with it: `~x` at the root is inside a claim of `**`, and before the
+    literal match the hook read the rule's refusal as outside."""
     module = _hook_module()
     assert module._scope_covers("**", "~x") is True
     assert module._scope_covers("**", "~user/x.py") is True
@@ -1572,3 +1573,220 @@ def test_hook_answers_a_resolved_landing_claim_in_the_repository_it_lies_in(tmp_
     assert r.returncode == 2, r.stderr
     assert "DURABLE CLAIM COLLISION" in r.stderr, r.stderr
     assert "other_agent" in r.stderr, r.stderr
+
+
+def test_hook_reads_a_nested_repositorys_live_claim(tmp_path):
+    """A repository inside the reported worktree keeps its own live claims.
+    A path in it is governed by the workspace the path lands in; the outer
+    table is asked too, so neither authority is dropped (security round 16,
+    P2)."""
+    a, b = tmp_path / "A", tmp_path / "A" / "vendor" / "B"
+    _repository_with_row(a, None)
+    (a / "vendor").mkdir()
+    _repository_with_row(
+        b, "| T-9 | other_agent | 2026-12-01 | scripts/lib/** | main |\n")
+
+    for spelled in ("vendor/B/scripts/lib/foo.py",
+                    str(b / "scripts/lib/foo.py")):
+        r = _hook_in(a, tmp_path, file_path=spelled)
+        assert r.returncode == 2, (spelled, r.stderr)
+        assert "DURABLE CLAIM COLLISION" in r.stderr, r.stderr
+        assert "other_agent" in r.stderr, r.stderr
+
+    # From the nested repository itself, the same claim blocks.
+    r = _hook_in(b, tmp_path, file_path="scripts/lib/foo.py")
+    assert r.returncode == 2, r.stderr
+
+    # The outer table keeps its reach over the nested tree.
+    c, nested = tmp_path / "C", tmp_path / "C" / "vendor" / "B"
+    _repository_with_row(
+        c, "| T-10 | other_agent | 2026-12-01 | vendor/** | main |\n")
+    (c / "vendor").mkdir()
+    _repository_with_row(nested, None)
+    r = _hook_in(c, tmp_path, file_path="vendor/B/scripts/lib/foo.py")
+    assert r.returncode == 2, r.stderr
+
+    # A path of the outer workspace is not governed by the nested table.
+    r = _hook_in(a, tmp_path, file_path="scripts/lib/foo.py")
+    assert r.returncode == 0, r.stderr
+    assert "COLLISION" not in r.stderr, r.stderr
+
+
+def test_hook_does_not_apply_a_claim_to_a_path_outside_the_workspace(tmp_path):
+    """A scope is a name inside the workspace. An absolute path outside it
+    was compared as a name too, and a path claim `*.py` matched it (the
+    fnmatch `*` crosses `/`): a false deny, no false grant (security round
+    16, P3)."""
+    c = tmp_path / "C"
+    _repository_with_row(
+        c, "| T-9 | other_agent | 2026-12-01 | *.py | main |\n")
+    outside = tmp_path / "outside" / "file.py"
+    outside.parent.mkdir()
+    outside.write_text("x\n", encoding="utf-8")
+    (c / "inside.py").write_text("x\n", encoding="utf-8")
+
+    for spelled in (str(outside), "../outside/file.py"):
+        r = _hook_in(c, tmp_path, file_path=spelled)
+        assert r.returncode == 0, (spelled, r.stderr)
+        assert "COLLISION" not in r.stderr, r.stderr
+
+    r = _hook_in(c, tmp_path, file_path="inside.py")
+    assert r.returncode == 2, r.stderr
+    assert "DURABLE CLAIM COLLISION" in r.stderr, r.stderr
+    assert "other_agent" in r.stderr, r.stderr
+
+
+def test_hook_reads_a_nested_repository_reached_by_a_lexical_spelling(tmp_path):
+    """The lexical spelling can land in a nested repository of the outer
+    workspace while the resolved landing lies elsewhere: the nested table
+    is asked for the lexical file too, so a live claim there is not lost."""
+    a, b = tmp_path / "A", tmp_path / "B"
+    c = a / "vendor" / "C"
+    _repository_with_row(a, None)
+    (a / "vendor").mkdir()
+    _repository_with_row(
+        c, "| T-9 | other_agent | 2026-12-01 | scripts/lib/** | main |\n")
+    _repository_with_row(b, None)
+    (b / "sub").mkdir()
+    (a / "link").symlink_to(b / "sub", target_is_directory=True)
+
+    # Resolved: B/vendor/C/... (not there); lexical: A/vendor/C/... (C).
+    r = _hook_in(a, tmp_path, file_path="link/../vendor/C/scripts/lib/foo.py")
+    assert r.returncode == 2, r.stderr
+    assert "DURABLE CLAIM COLLISION" in r.stderr, r.stderr
+    assert "other_agent" in r.stderr, r.stderr
+
+
+def test_scope_covers_reads_the_directory_form_and_an_empty_path():
+    """A scope ending /** covers the directory itself, as the writer's
+    overlap rule reads it; an empty path and `.` match no scope, so a claim
+    on `**` cannot deny a path the writer never names (standards round 16,
+    P3)."""
+    module = _hook_module()
+    assert module._scope_covers("scripts/lib/**", "scripts/lib") is True
+    assert module._scope_covers("**", "") is False
+    assert module._scope_covers("**", ".") is False
+
+
+def _three_level_repositories(base: Path, middle_row: str) -> tuple[Path, Path, Path]:
+    """A holds B and B holds C; B's committed table carries `middle_row`,
+    A's and C's carry none."""
+    base.mkdir(parents=True, exist_ok=True)
+    a = base / "A"
+    _repository_with_row(a, None)
+    (a / "vendor").mkdir()
+    b = a / "vendor" / "B"
+    _repository_with_row(b, middle_row)
+    (b / "vendor").mkdir()
+    c = b / "vendor" / "C"
+    _repository_with_row(c, None)
+    return a, b, c
+
+
+def test_hook_reads_every_repository_between_the_landing_and_the_workspace(tmp_path):
+    """A repository can sit two levels down: A holds B and B holds C. The
+    nested table asked for a path in C was the nearest one, C's, so a live
+    claim of B was bypassed from A, as the nested table itself was bypassed
+    from its parent before (security round 16, P2, one level deeper).
+    Every repository between the landing and the reported workspace adds
+    its claims, the nearest first; a repository above the reported
+    workspace is not read."""
+    for scope in ("**", "vendor/**"):
+        base = tmp_path / scope.replace("/", "_").replace("*", "x")
+        a, b, c = _three_level_repositories(
+            base, f"| T-11 | other_agent | 2026-12-01 | {scope} | main |\n")
+
+        r = _hook_in(a, tmp_path, file_path="vendor/B/vendor/C/lib/x.py")
+        assert r.returncode == 2, (scope, r.stderr)
+        assert "DURABLE CLAIM COLLISION" in r.stderr, (scope, r.stderr)
+        assert "other_agent" in r.stderr, (scope, r.stderr)
+
+        # Invoked from B, the same claim blocks the same path.
+        r = _hook_in(b, tmp_path, file_path="vendor/C/lib/x.py")
+        assert r.returncode == 2, (scope, r.stderr)
+
+        # Invoked from C, the repository the path lands in governs alone.
+        r = _hook_in(c, tmp_path, file_path="lib/x.py")
+        assert r.returncode == 0, (scope, r.stderr)
+        assert "COLLISION" not in r.stderr, (scope, r.stderr)
+
+    # The repositories on the way, the one the path lands in first.
+    module = _hook_module()
+    roots = module._nested_workspaces(str(c / "lib" / "x.py"), a)
+    assert len(roots) == 2, roots
+    assert roots[0].samefile(c) and roots[1].samefile(b), roots
+
+
+def test_hook_reads_every_repository_a_lexical_spelling_passes_through(tmp_path):
+    """The lexical half of the same rule. `link/../vendor/B/vendor/C/x.py`
+    resolves into another repository and is written into A; the nested
+    table asked for that file was the nearest one, so a live claim of the
+    repository that holds the path was bypassed."""
+    a, _, _ = _three_level_repositories(
+        tmp_path, "| T-11 | other_agent | 2026-12-01 | ** | main |\n")
+    d = tmp_path / "D"
+    _repository_with_row(d, None)
+    (d / "sub").mkdir()
+    (a / "link").symlink_to(d / "sub", target_is_directory=True)
+
+    # Resolved: D/vendor/B/... (not there); lexical: A/vendor/B/vendor/C.
+    r = _hook_in(a, tmp_path, file_path="link/../vendor/B/vendor/C/lib/x.py")
+    assert r.returncode == 2, r.stderr
+    assert "DURABLE CLAIM COLLISION" in r.stderr, r.stderr
+    assert "other_agent" in r.stderr, r.stderr
+
+
+def test_a_stray_git_entry_fails_closed_and_names_the_cause(tmp_path):
+    """A `.git` entry marks a repository without asking Git. A `.git` file
+    that resolves to no repository leaves the nested table unreadable: the
+    hook fails closed and names the cause, over-tight and never a grant. An
+    empty `.git` directory is a repository with no table, so it is
+    claim-free. The outer table is asked first, so its claim still denies."""
+    d = tmp_path / "D"
+    _repository_with_row(d, None)
+    junk = d / "junk" / "deep"
+    junk.mkdir(parents=True)
+    (junk / ".git").write_text("garbage: not a repository\n", encoding="utf-8")
+    (junk / "x.py").write_text("x\n", encoding="utf-8")
+    r = _hook_in(d, tmp_path, file_path="junk/deep/x.py")
+    assert r.returncode == 2, r.stderr
+    assert "DURABLE_CLAIMS_UNREADABLE" in r.stderr, r.stderr
+
+    e = tmp_path / "E"
+    _repository_with_row(e, None)
+    (e / "junk2" / ".git").mkdir(parents=True)
+    r = _hook_in(e, tmp_path, file_path="junk2/x.py")
+    assert r.returncode == 0, r.stderr
+    assert "COLLISION" not in r.stderr, r.stderr
+
+    f = tmp_path / "F"
+    _repository_with_row(f, "| T-11 | other_agent | 2026-12-01 | src/** | main |\n")
+    (f / "src" / "nested").mkdir(parents=True)
+    (f / "src" / "nested" / ".git").write_text("garbage\n", encoding="utf-8")
+    r = _hook_in(f, tmp_path, file_path="src/nested/a.py")
+    assert r.returncode == 2, r.stderr
+    assert "DURABLE CLAIM COLLISION" in r.stderr, r.stderr
+    assert "other_agent" in r.stderr, r.stderr
+
+
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: 1)() == 0,
+                    reason="root may ask any directory")
+def test_hook_fails_closed_when_a_directory_on_the_way_cannot_be_asked(tmp_path):
+    """A directory between the landing and the workspace that cannot be
+    asked leaves it unknown which repositories hold the path, and the walk
+    that finds them answered none, so a live claim of the repository under
+    it was not read. Unknown is no permission: the hook fails closed and
+    names the cause."""
+    a, b, _ = _three_level_repositories(
+        tmp_path, "| T-11 | other_agent | 2026-12-01 | ** | main |\n")
+    locked = b / "locked"
+    locked.mkdir()
+    (locked / "x.py").write_text("x\n", encoding="utf-8")
+    locked.chmod(0o000)
+    try:
+        r = _hook_in(a, tmp_path, file_path="vendor/B/locked/x.py")
+    finally:
+        locked.chmod(0o700)
+    assert r.returncode == 2, r.stderr
+    assert "DURABLE_CLAIMS_UNREADABLE" in r.stderr, r.stderr
+    assert "cannot be determined" in r.stderr, r.stderr
