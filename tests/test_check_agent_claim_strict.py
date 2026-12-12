@@ -24,7 +24,7 @@ from pathlib import Path
 import pytest
 
 from tests.test_conductor import (_clone_with_a_published_tracking_ref,
-                                  _link_put_on_the_way)
+                                  _link_put_on_the_way, _older_interpreter)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 HOOK = REPO_ROOT / "scripts" / "hooks" / "check_agent_claim.py"
@@ -193,11 +193,13 @@ def _hook_env(tmp_path: Path, extra_env: dict | None = None) -> dict:
 
 def _hook_run(payload: str, repo: Path, tmp_path: Path,
               process_cwd: str | None = None,
-              extra_env: dict | None = None) -> subprocess.CompletedProcess:
+              extra_env: dict | None = None,
+              python: str = sys.executable) -> subprocess.CompletedProcess:
     """Run the real hook script once, on one payload as a harness hands it
-    over."""
+    over. `python` is the interpreter that starts it when that is not the
+    one running the tests."""
     return subprocess.run(
-        [sys.executable, str(HOOK)], input=payload,
+        [python, str(HOOK)], input=payload,
         capture_output=True, text=True, encoding="utf-8", errors="replace",
         env=_hook_env(tmp_path, extra_env), cwd=process_cwd or str(repo), timeout=30)
 
@@ -1793,14 +1795,16 @@ def test_hook_fails_closed_when_a_directory_on_the_way_cannot_be_asked(tmp_path)
 
 
 @pytest.mark.skipif(os.sep == "\\", reason="a backslash is no character of a name there")
-def test_a_backslash_in_a_name_is_a_character_and_not_a_separator(tmp_path):
+def test_a_name_with_a_backslash_is_still_a_file_of_the_workspace(tmp_path):
     """Where a backslash does not separate directories it is a character of
     a name, and `..\\x.py` is a file of the workspace. The guard that keeps
     a scope from a path outside the workspace replaced every backslash by a
     slash first, read that name as a parent path, and let the edit through
     beside a live claim on `**` and on `*.py` (exit 0, where exit 2 was
     answered before the guard): a grant inside a claim, brought in by the
-    round-16 fix (security round 17, P2)."""
+    round-16 fix (security round 17, P2). Whether a path is outside is
+    decided on its spelling now; inside, the path takes the writer's one
+    reading, and that reading finds the claim."""
     module = _hook_module()
     assert module._scope_covers("**", "..\\x.py") is True
     assert module._scope_covers("*.py", "..\\x.py") is True
@@ -1822,11 +1826,11 @@ def test_a_backslash_in_a_name_is_a_character_and_not_a_separator(tmp_path):
                     reason="root may ask any directory")
 def test_hook_fails_closed_when_the_landing_cannot_be_reached_at_all(tmp_path):
     """The directory that cannot be asked can sit further from the landing
-    than one level: two levels above it, or above the nested repository.
-    The first existing directory could not even be located then, that
-    failure was answered as no nested repository, and the live claim of the
-    repository under it was not read (exit 0; security round 17, P2).
-    Unknown is no permission: exit 2, the cause named."""
+    than one level: two levels above it. The first existing directory could
+    not even be located then, that failure was answered as no nested
+    repository, and the live claim of B, which holds that directory, was not
+    read (exit 0; security round 17, P2). Unknown is no permission: exit 2,
+    the cause named."""
     a, b, _ = _three_level_repositories(
         tmp_path, "| T-11 | other_agent | 2026-12-01 | ** | main |\n")
     locked = b / "locked"
@@ -1939,3 +1943,154 @@ def test_hook_reads_a_nested_repository_for_a_lexical_landing_in_the_same_reposi
     r = _hook_in(a, tmp_path, file_path="other/../x.py")
     assert r.returncode == 0, r.stderr
     assert "COLLISION" not in r.stderr, r.stderr
+
+
+# ------------------------------------------ review round 18 (#102 A1, 9db1d12b1)
+
+
+def test_hook_answers_under_an_older_interpreter(tmp_path):
+    """The project declares Python 3.9 as its oldest interpreter
+    (`pyproject.toml`), and a harness starts its hooks with whatever
+    `python3` comes first. Under the system Python 3.9 the hook denied every
+    gated edit: the authority read indexed the parents of a path with a
+    slice, which that interpreter has no answer for, and the failure was
+    read as unreadable authority (security round 18, P2). Under the oldest
+    interpreter on this machine it answers as it does here."""
+    python = _older_interpreter()
+    if python is None:
+        pytest.skip("no interpreter older than this one is installed")
+    plain = tmp_path / "plain"
+    _repository_with_row(plain, None)
+    claimed = tmp_path / "claimed"
+    _repository_with_row(
+        claimed, "| T-13 | other_agent | 2026-12-01 | scripts/lib/** | main |\n")
+    outer = tmp_path / "outer"
+    _repository_with_row(outer, None)
+    (outer / "vendor").mkdir()
+    _repository_with_row(
+        outer / "vendor" / "B", "| T-13 | other_agent | 2026-12-01 | ** | main |\n")
+
+    def under(repo: Path, file_path: str) -> subprocess.CompletedProcess:
+        return _hook_run(json.dumps({"tool_name": "Edit",
+                                     "tool_input": {"file_path": file_path},
+                                     "cwd": str(repo)}), repo, tmp_path, python=python)
+
+    r = under(plain, "README.md")
+    assert r.returncode == 0, r.stderr
+    assert "Traceback" not in r.stderr and "UNREADABLE" not in r.stderr, r.stderr
+    r = under(claimed, "scripts/lib/foo.py")
+    assert r.returncode == 2 and "DURABLE CLAIM COLLISION" in r.stderr, r.stderr
+    r = under(outer, "vendor/B/x.py")
+    assert r.returncode == 2 and "DURABLE CLAIM COLLISION" in r.stderr, r.stderr
+
+
+@pytest.mark.skipif(os.sep == "\\", reason="a backslash is the separator there: the name is a directory and a file")
+def test_a_scope_that_names_a_file_with_a_backslash_protects_that_file(tmp_path):
+    """The writer reads a backslash as a separator on every platform, so a
+    scope typed on Windows names the same files elsewhere. The hook read the
+    path as it was spelled: beside a live claim on `a\\x.py` the comparison
+    was `a\\x.py` against the pattern `a/x.py`, and the file of that name
+    was granted beside its own claim (exit 0; exit 2 at the base of this
+    PR) while that other file was denied (security round 18, P2). A path
+    inside the workspace takes the writer's one reading now. The two names
+    are one to that reading: both are denied, and no claim on one lets an
+    edit to the other through."""
+    for scope, name in (("a\\x.py", "literal"), ("*\\x.py", "glob")):
+        repo = tmp_path / name
+        _repository_with_row(
+            repo, f"| T-13 | other_agent | 2026-12-01 | {scope} | main |\n")
+        for spelled in ("a\\x.py", "a/x.py"):
+            r = _hook_in(repo, tmp_path, file_path=spelled)
+            assert r.returncode == 2, (scope, spelled, r.stderr)
+            assert "DURABLE CLAIM COLLISION" in r.stderr, (scope, spelled, r.stderr)
+            assert "other_agent" in r.stderr, (scope, spelled, r.stderr)
+
+
+def test_hook_answers_for_a_working_directory_reported_through_a_link(tmp_path):
+    """The lexical file was formed from the reported working directory after
+    the filesystem had resolved it. A harness that joins that directory as
+    it is spelled writes another file: with `X/lb2` a link to `A/vendor/B`,
+    a relative `../x.py` is `X/x.py` for it and `A/vendor/x.py` for the
+    filesystem. The hook read the dots from where the link leads, and the
+    claimed file in X was never asked for (exit 0; security round 18, P2).
+    The lexical file is formed from the reported directory as spelled."""
+    x = tmp_path / "X"
+    _repository_with_row(x, "| T-13 | other_agent | 2026-12-01 | x.py | main |\n")
+    a = tmp_path / "A"
+    _repository_with_row(a, None)
+    (a / "vendor").mkdir()
+    _repository_with_row(a / "vendor" / "B", None)
+    (x / "lb2").symlink_to(a / "vendor" / "B", target_is_directory=True)
+
+    r = _hook_in(a, tmp_path, payload_cwd=str(x / "lb2"), file_path="../x.py")
+    assert r.returncode == 2, r.stderr
+    assert "DURABLE CLAIM COLLISION" in r.stderr, r.stderr
+    assert "other_agent" in r.stderr, r.stderr
+    # Spelled directly, the file was always answered for.
+    r = _hook_in(x, tmp_path, file_path="x.py")
+    assert r.returncode == 2, r.stderr
+
+
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: 1)() == 0,
+                    reason="root may walk any directory")
+def test_hook_refuses_rather_than_crashes_when_a_live_scope_item_cannot_be_walked(tmp_path):
+    """A live claim whose scope names a path that cannot be walked cannot be
+    proven apart from any edit. The walk raised out of the hook: exit 1 and
+    a traceback, which a harness that starts the file itself may take as no
+    block (security round 18, P3). The hook refuses with the reason named,
+    as it does for a scope it cannot compare."""
+    repo = tmp_path / "locked"
+    _repository_with_row(
+        repo, "| T-13 | other_agent | 2026-12-01 | lock/x.py; src/** | main |\n")
+    locked = repo / "lock"
+    locked.mkdir()
+    (locked / "x.py").write_text("x\n", encoding="utf-8")
+    locked.chmod(0o000)
+    try:
+        answers = [_hook_in(repo, tmp_path, file_path=spelled)
+                   for spelled in ("src/x.py", "README.md")]
+    finally:
+        locked.chmod(0o700)
+    for r in answers:
+        assert "Traceback" not in r.stderr, r.stderr
+        assert r.returncode == 2, r.stderr
+        assert "DURABLE CLAIM COLLISION" in r.stderr, r.stderr
+        assert "cannot be compared with a path" in r.stderr, r.stderr
+
+
+def test_hook_refuses_rather_than_crashes_when_a_live_scope_item_is_too_long(tmp_path):
+    """The same for a scope item no filesystem can hold: exit 2 with the
+    reason named, not exit 1 and a traceback (security round 18, P3)."""
+    repo = tmp_path / "long"
+    item = "a" * 300 + "/" + "b" * 300 + "/x.py"
+    _repository_with_row(
+        repo, f"| T-13 | other_agent | 2026-12-01 | {item}; src/** | main |\n")
+    for spelled in ("src/x.py", "README.md"):
+        r = _hook_in(repo, tmp_path, file_path=spelled)
+        assert "Traceback" not in r.stderr, r.stderr
+        assert r.returncode == 2, r.stderr
+        assert "cannot be compared with a path" in r.stderr, r.stderr
+
+
+def test_hook_fails_closed_when_reading_the_authority_raises_the_unexpected(tmp_path, monkeypatch):
+    """Anything else that reading the authority raises is unknown authority
+    too. Only the reader's own typed error was caught; anything else left
+    the hook with exit 1 and a traceback, which is neither the code that
+    allows an edit nor the code that denies one (security round 18, P3)."""
+    import importlib.util as ilu
+    import io
+    spec = ilu.spec_from_file_location("claim_hook_unexpected", HOOK)
+    mod = ilu.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    repo = tmp_path / "plain"
+    _repository_with_row(repo, None)
+
+    def explode(*_args, **_kwargs):
+        raise RuntimeError("a failure no reader typed")
+
+    for name in ("HOOK_SKIP", "AWIKI_CLAIM_GATE", "AWIKI_DURABLE_CLAIMS_FILE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(
+        {"tool_name": "Edit", "tool_input": {"file_path": "README.md"}, "cwd": str(repo)})))
+    monkeypatch.setattr(mod, "_durable_claims", explode)
+    assert mod.main() == 2

@@ -375,6 +375,10 @@ def _link_on_the_way(root: Path, spelled: str) -> str | None:
 
     Walked as spelled, not in lower case: on a filesystem that distinguishes
     case the link exists under one spelling only.
+
+    Raises ``OSError`` when a part of the path cannot be asked (a directory
+    that cannot be read, a name too long for the filesystem): the item is
+    then one that cannot be compared either, and `_scope_reason` says so.
     """
     marker = _SCOPE_META.search(spelled)
     literal = spelled[:marker.start()] if marker else spelled
@@ -390,7 +394,12 @@ def _scope_reason(item: str, root: Path | None = None) -> str:
     """Why one scope item cannot be compared with a path."""
     if _not_a_path(item):
         return "a scope item is a path, not Markdown and not a quoted string"
-    link = _link_on_the_way(root, item) if root is not None else None
+    if root is None:
+        return "it is not a path that can be compared with a file"
+    try:
+        link = _link_on_the_way(root, item)
+    except OSError as exc:
+        return f"its path cannot be walked ({exc})"
     if link is not None:
         return f"it passes through the symbolic link {link}; name the path the link leads to"
     return "it is not a path that can be compared with a file"
@@ -417,9 +426,13 @@ def _scope_pattern(item: str, root: Path | None = None) -> str | None:
     be published as a glob (`x[.]`, `x[ ]`, `[~]x`). The characters
     Markdown and HTML write around a path are
     refused for a scope item by `_not_a_path`, which the writer asks first;
-    a file can carry them, and its path is compared as written. With
-    ``root`` a scope item is walked on disk: one that passes through a
-    symbolic link of the repository cannot be compared (`_link_on_the_way`).
+    a file can carry them, and its path is compared as written. A backslash
+    separates directories on every platform, here for a scope item and in
+    the hook for a path: a scope typed on Windows names the same files
+    elsewhere, and a name that carries a backslash is read as the path it
+    spells there, so a claim on `a\\x.py` covers `a/x.py` too. With ``root``
+    a scope item is walked on disk: one that passes through a symbolic link
+    of the repository cannot be compared (`_link_on_the_way`).
     """
     spelled = unicodedata.normalize("NFC", item.strip()).replace("\\", "/")
     pat = spelled.casefold()
@@ -482,10 +495,10 @@ def _require_the_published_row(c: dict, topic: str, scope: str, branch: str) -> 
 def _scope_problem(scope: str, root: Path | None = None) -> str | None:
     """Why the scopes of one claim cannot be checked, or None.
 
-    A claim with no scope, or with an item `_scope_pattern` refuses, cannot
-    be proven apart from any other. The writer refuses to publish beside
-    such a live claim, and the hook denies the edit beside it. Both ask
-    here, so the two cannot disagree about which scope that is.
+    A claim with no scope, or with an item `_scope_pattern` refuses or
+    cannot walk, cannot be proven apart from any other. The writer refuses
+    to publish beside such a live claim, and the hook denies the edit beside
+    it. Both ask here, so the two cannot disagree about which scope that is.
     """
     from .state import _scope_items
 
@@ -493,7 +506,14 @@ def _scope_problem(scope: str, root: Path | None = None) -> str | None:
     if not items:
         return "the claim has no scope"
     for item in items:
-        if _not_a_path(item) or _scope_pattern(item, root) is None:
+        if _not_a_path(item):
+            return (f"the scope {item!r} cannot be compared with a path: "
+                    f"{_scope_reason(item, root)}")
+        try:
+            compared = _scope_pattern(item, root) is None
+        except OSError:
+            compared = True     # a path that cannot be walked cannot be compared
+        if compared:
             return (f"the scope {item!r} cannot be compared with a path: "
                     f"{_scope_reason(item, root)}")
     return None
@@ -664,7 +684,10 @@ def _authority_claims(root: Path, *, table_absent_ok: bool = False) -> list[dict
         # directory on the way to the ref.
         if os.path.islink(path.parents[len(ref.split("/")) - 1] / "packed-refs"):
             raise _unreadable(ref, "a symbolic link sits at the packed-refs file")
-        on_the_way = path.parents[:len(ref.split("/")) - 1]
+        # Indexed one by one: a slice of `parents` is answered from Python
+        # 3.10 on, and this read denied every request under 3.9.
+        on_the_way = [path.parents[index]
+                      for index in range(len(ref.split("/")) - 1)]
         for directory in on_the_way:
             if os.path.islink(directory):
                 raise _unreadable(ref, "a symbolic link sits on the way to the ref")

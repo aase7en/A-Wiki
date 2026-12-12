@@ -134,6 +134,17 @@ def _reported_directory(data: dict) -> Path:
         return Path(cwd)
 
 
+def _spelled_directory(data: dict) -> Path:
+    """The working directory the payload reports, as it is spelled. A
+    harness that joins it with a relative path and removes the dots without
+    resolving anything writes the file this spelling names. Through a link
+    that is another file than the one the filesystem resolves it to."""
+    cwd = data.get("cwd") if isinstance(data, dict) else None
+    if not (isinstance(cwd, str) and cwd.strip()):
+        return REPO_ROOT
+    return Path(cwd) if Path(cwd).is_absolute() else Path(os.path.abspath(cwd))
+
+
 def _reported_workspace(data: dict) -> tuple[Path, bool]:
     """The repository of the reported working directory, and whether it is
     a Git worktree.
@@ -427,24 +438,33 @@ def _scope_covers(scope: str, rel: str, root: Path | None = None) -> bool:
     A path outside the workspace is returned by `_relative_path` as
     spelled; it matches no scope here. `fnmatch` lets `*` cross `/`, and a
     path claim `*.py` matched an absolute outside path before this guard:
-    a false deny, no false grant. A backslash is read as a separator only
-    on a platform that uses it as one. Elsewhere it is a character of a
-    name: `..\\x.py` is a file, and reading it as a parent path let an
-    edit beside a live claim through.
+    a false deny, no false grant. Whether a path is outside is decided on
+    its spelling, before a backslash is read as a separator: where a
+    backslash is a character of a name, `..\\x.py` is a file of the
+    workspace, and reading it as a parent path first let an edit beside a
+    live claim through. Inside, the path takes the writer's one reading
+    (`conductor.bridge._scope_pattern`): a backslash separates directories
+    on every platform, so a scope typed on Windows names the same files
+    here, and a claim on `a\\x.py` covers the file of that name.
     """
     from fnmatch import fnmatchcase
 
     from conductor.bridge import _scope_pattern
     from conductor.state import _scope_items
 
-    raw = rel.replace("\\", "/") if os.sep == "\\" else rel
+    raw = rel
     if os.path.isabs(raw) or raw == ".." or raw.startswith("../"):
         return False
-    literal = unicodedata.normalize("NFC", rel).casefold()
+    literal = unicodedata.normalize("NFC", raw.replace("\\", "/")).casefold()
     if not literal or literal == ".":
         return False
     for item in _scope_items(scope):
-        pattern = _scope_pattern(item, root)
+        try:
+            pattern = _scope_pattern(item, root)
+        except OSError:
+            # A path that cannot be walked covers nothing here; `_scope_problem`
+            # names it, and the caller refuses the edit on it.
+            continue
         if pattern is None:
             continue
         if fnmatchcase(literal, pattern):
@@ -593,8 +613,17 @@ def main() -> int:
         # The same edit with `..` removed lexically can be a file of another
         # repository: with `A/link` pointing at `B/sub`,
         # `link/../scripts/lib/foo.py` resolves into B and is written into A.
-        # That landing is answered for in A, whose claims govern it.
-        lexical = os.path.normpath(landing)
+        # That landing is answered for in A, whose claims govern it. The
+        # file is formed from the reported directory as it is spelled: a
+        # harness that joins it without resolving it, and then removes the
+        # dots, writes that file also when the directory is a link and the
+        # dots cross it.
+        spelled_landing = _landing_path(file_path, _spelled_directory(data))
+        lexical = os.path.normpath(spelled_landing)
+        # Another file only when removing the dots changed the spelling. A
+        # directory spelled through a link that the dots do not cross names
+        # one file, and it is not asked for twice.
+        lexical_differs = lexical != spelled_landing
         lexical_root = _workspace_for(
             lexical, reported, reported_is_repository)
     except Exception as exc:
@@ -650,7 +679,7 @@ def main() -> int:
         # The lexical file can lie in another place of the same repository:
         # with `A/vendor/B/link` pointing at `A/other`, `vendor/B/link/../x.py`
         # is written into B. B is asked for that file too.
-        if collision is None and lexical != landing:
+        if collision is None and lexical_differs:
             collision = _nested_collision(lexical, me, workspace_root)
         if collision is None and lexical_root != workspace_root:
             lexical_path = _spelled_relative_path(lexical, lexical_root)
@@ -661,35 +690,6 @@ def main() -> int:
                     spelled=lexical_path)
                 if collision is None:
                     collision = _nested_collision(lexical, me, lexical_root)
-        if collision:
-            durable_other, problem = collision
-            note = (f"  note        : {problem}, so the edit cannot be proven "
-                    "outside this claim\n" if problem else "")
-            sys.stderr.write(
-                f"🛑 DURABLE CLAIM COLLISION — {durable_other['agent']} owns this surface\n\n"
-                f"  file        : {file_path}\n"
-                f"  task        : {durable_other['chunk']}\n"
-                f"  branch      : {durable_other['branch']}\n"
-                f"  scope       : {durable_other['scope']}\n"
-                f"{note}"
-                "  authority   : COLLAB.md/Git (canonical durable claim)\n"
-            )
-            return 2
-
-        # Unclaimed work on a shared surface — nudge, do not block.
-        if is_shared_surface(relative_path):
-            try:
-                mine = [c for c in ac.live() if c.get("agent") == me]
-            except Exception:
-                mine = []
-            if not mine and not _has_own_durable_claim(landing, me, workspace_root, claims):
-                sys.stderr.write(
-                    f"🤝 ยังไม่ได้ประกาศ claim — กำลังแก้ shared surface ({file_path})\n"
-                    f"   agent อื่นจะไม่รู้ว่าคุณทำอะไรอยู่ และอาจทำซ้ำ\n"
-                    f"   หา exact task_id จาก WO/COLLAB ก่อน แล้วประกาศ: "
-                    f"MCP `claim_acquire` task_id=\"<WO-ID>\" agent=\"{me}\" "
-                    f"scope=[...] goal=\"<done criteria>\"\n"
-                )
     except DurableClaimsUnavailable as exc:
         # Durable authority that exists and cannot be evaluated: deny typed,
         # fail closed. The reason is the reader's, passed on as it is, so the
@@ -707,6 +707,52 @@ def main() -> int:
             "         repository state that holds it).\n"
         )
         return 2
+    except Exception as exc:
+        # Anything else the authority read raised is unknown authority too.
+        # It left the hook with exit 1 and a traceback, which is neither the
+        # code that allows an edit nor the code that denies one, and a
+        # harness that starts this file itself may take as no block.
+        sys.stderr.write(
+            "🛑 DURABLE_CLAIMS_UNREADABLE — the durable claims cannot be read,\n"
+            "  so claim ownership cannot be evaluated; failing closed.\n\n"
+            f"  file  : {file_path}\n"
+            f"  cause : {type(exc).__name__}: {exc}\n"
+        )
+        return 2
+
+    if collision:
+        durable_other, problem = collision
+        note = (f"  note        : {problem}, so the edit cannot be proven "
+                "outside this claim\n" if problem else "")
+        sys.stderr.write(
+            f"🛑 DURABLE CLAIM COLLISION — {durable_other['agent']} owns this surface\n\n"
+            f"  file        : {file_path}\n"
+            f"  task        : {durable_other['chunk']}\n"
+            f"  branch      : {durable_other['branch']}\n"
+            f"  scope       : {durable_other['scope']}\n"
+            f"{note}"
+            "  authority   : COLLAB.md/Git (canonical durable claim)\n"
+        )
+        return 2
+
+    # Unclaimed work on a shared surface — nudge, do not block.
+    if is_shared_surface(relative_path):
+        try:
+            mine = [c for c in ac.live() if c.get("agent") == me]
+        except Exception:
+            mine = []
+        try:
+            held = _has_own_durable_claim(landing, me, workspace_root, claims)
+        except Exception:
+            held = True     # a nudge that cannot be decided is not given
+        if not mine and not held:
+            sys.stderr.write(
+                f"🤝 ยังไม่ได้ประกาศ claim — กำลังแก้ shared surface ({file_path})\n"
+                f"   agent อื่นจะไม่รู้ว่าคุณทำอะไรอยู่ และอาจทำซ้ำ\n"
+                f"   หา exact task_id จาก WO/COLLAB ก่อน แล้วประกาศ: "
+                f"MCP `claim_acquire` task_id=\"<WO-ID>\" agent=\"{me}\" "
+                f"scope=[...] goal=\"<done criteria>\"\n"
+            )
     return 0
 
 

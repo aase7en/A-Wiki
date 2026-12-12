@@ -1360,6 +1360,61 @@ def _link_put_on_the_way(clone, place, away):
         (git / place).symlink_to(away, target_is_directory=True)
 
 
+def _older_interpreter() -> str | None:
+    """An interpreter installed on this machine that is older than the one
+    running the tests, or None. The project declares Python 3.9 as its
+    oldest (`pyproject.toml`), and a harness starts its hooks with whatever
+    `python3` comes first. The suites cannot run under such an interpreter
+    here (it has no test framework), so the writer and the hook are started
+    under it instead. One definition for K29 and for its hook twin in
+    tests/test_check_agent_claim_strict.py."""
+    import shutil
+    found: list[tuple[tuple[int, ...], str]] = []
+    for name in ("/usr/bin/python3", "python3.8", "python3.9", "python3.10", "python3.11"):
+        path = shutil.which(name)
+        if path is None:
+            continue
+        try:
+            asked = subprocess.run([path, "-c", "import sys; print(*sys.version_info[:3])"],
+                                   capture_output=True, text=True, timeout=30)
+            version = tuple(int(part) for part in asked.stdout.split())
+        except (OSError, ValueError):
+            continue
+        if len(version) == 3 and version < sys.version_info[:3]:
+            found.append((version, path))
+    return min(found)[1] if found else None
+
+
+_WRITER_UNDER_ONE_INTERPRETER = """
+import json, sys
+from conductor.bridge import ClaimConflict, add_claim
+repo, store = sys.argv[1], sys.argv[2]
+answer = {}
+try:
+    answer["published"] = add_claim(repo_root=repo, topic="T-A", agent="zcode",
+                                    scope="scripts/**", branch="main",
+                                    claims_store=store)["claimed"]
+except Exception as exc:
+    answer["published_error"] = type(exc).__name__ + ": " + str(exc)[:160]
+try:
+    add_claim(repo_root=repo, topic="T-B", agent="other_agent", scope="scripts/x.py",
+              branch="main", claims_store=store)
+    answer["overlapping"] = "claimed"
+except ClaimConflict:
+    answer["overlapping"] = "refused"
+except Exception as exc:
+    answer["overlapping_error"] = type(exc).__name__ + ": " + str(exc)[:160]
+print(json.dumps(answer))
+"""
+
+
+def _started_without_bypasses(args: list[str], **kwargs) -> subprocess.CompletedProcess:
+    """Run a command with no bypass variable in its environment."""
+    env = {name: value for name, value in os.environ.items()
+           if name not in ("HOOK_SKIP", "AWIKI_CLAIM_GATE", "AWIKI_DURABLE_CLAIMS_FILE")}
+    return subprocess.run(args, env=env, **kwargs)
+
+
 class TestSharedWorktreeScenarios:
     """#102 A1 scenarios the V3.3 candidate does not exercise, driven through
     REAL linked Git worktrees of one repository, and through real clones of a
@@ -2933,3 +2988,34 @@ class TestSharedWorktreeScenarios:
             with pytest.raises(ClaimConflict, match="scope overlaps live claim 'T-A'"):
                 self._claim(lone, topic="T-B", agent="other_agent", scope=f"docs/{asked}/**")
             assert "T-B" not in (lone / "COLLAB.md").read_text(encoding="utf-8")
+
+    def test_k28_the_writer_answers_under_an_older_interpreter(self, tmp_path):
+        """Under the system Python 3.9 the writer failed closed on every
+        request: the authority read indexed the parents of a path with a
+        slice, which that interpreter has no answer for (security round 18,
+        P2). It publishes, and refuses an overlapping scope, under the oldest
+        interpreter on this machine."""
+        python = _older_interpreter()
+        if python is None:
+            pytest.skip("no interpreter older than this one is installed")
+        lone = self._repo_with_committed_table(tmp_path / "lone", self.HEAD)
+        run = _started_without_bypasses(
+            [python, "-c", _WRITER_UNDER_ONE_INTERPRETER,
+             str(lone), str(tmp_path / "store.json")],
+            cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=180)
+        assert "Traceback" not in run.stderr, run.stderr[-600:]
+        answer = json.loads(run.stdout.strip().splitlines()[-1])
+        assert answer.get("published") is True, answer
+        assert answer.get("overlapping") == "refused", answer
+
+    def test_k29_a_backslash_in_a_scope_item_is_a_separator_on_every_platform(self):
+        """One reading for a scope item, whatever platform it is typed on: a
+        backslash separates directories, so a table typed on Windows names
+        the same files elsewhere. The hook read a path as it was spelled,
+        and a file its own claim named with a backslash was granted beside
+        that claim (security round 18, P2). The hook's half of the rule is
+        tested in tests/test_check_agent_claim_strict.py."""
+        from conductor.bridge import _scope_pattern
+        assert _scope_pattern("a\\x.py") == _scope_pattern("a/x.py") == "a/x.py"
+        assert _scope_pattern("*\\x.py") == "*/x.py"
+        assert _scope_pattern("scripts\\lib\\**") == "scripts/lib/**"
