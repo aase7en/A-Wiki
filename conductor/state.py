@@ -6,6 +6,7 @@ snapshot others (gate/CLI) reason over.
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -66,7 +67,81 @@ def parse_claims_strict(collab: Path) -> list[dict]:
         text = collab.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeError) as exc:
         raise ClaimLookupError(f"CLAIM_TABLE_UNAVAILABLE: {exc}") from None
-    claims: list[dict] = []
+    return _parse_claims_strict_text(text)
+
+
+_SEP_CELL = re.compile(r":?-+:?")
+
+
+def _split_row(line: str) -> list[str]:
+    """The cells of one table row. Only the outer delimiters are removed;
+    empty edge cells are kept."""
+    body = line[1:-1] if line.endswith("|") else line[1:]
+    return [cell.strip() for cell in body.split("|")]
+
+
+def _name(cell: str) -> str:
+    """A header cell as a name: lower case, letters and digits only."""
+    return re.sub(r"[^a-z0-9]+", "", cell.lower())
+
+
+def _claims_header_width(cells: list[str]) -> int | None:
+    """The width of a claims header, or None for any other row.
+
+    A claims header starts with ``Chunk/WO``. With five cells that is all the
+    readers need: they take the owner, the date, the scope and the branch
+    from fixed positions. A header of four cells must also NAME the columns:
+    `templates/work-orders/COLLAB.md` installs one (`Chunk/WO | Agent |
+    Claimed | Scope (files)`), and every repository adopted from it holds
+    its claims there. In that table the scope is the fourth cell as well, so
+    the readers can evaluate it. They refused it as a table of another
+    width, and in such a repository no edit could prove itself outside a
+    claim.
+    """
+    if cells[0].lower() != "chunk/wo":
+        return None
+    if len(cells) == 5:
+        return 5
+    if (len(cells) == 4 and [_name(cell) for cell in cells[1:3]] == ["agent", "claimed"]
+            and _name(cells[3]).startswith("scope")):
+        return 4
+    return None
+
+
+def _row_widths(width: int) -> tuple[int, ...]:
+    """The widths a row may have under a claims header of ``width`` cells.
+
+    Under five columns a row has five cells. Under four it has four (no
+    branch is recorded), or five: the claim writer publishes its row with
+    the branch in a fifth cell, in a table whose header has four as in any
+    other.
+    """
+    return (width, 5) if width == 4 else (5,)
+
+
+def _expected_cells(width: int) -> str:
+    """What a row under a claims header of ``width`` cells may have, as a
+    message says it (`_row_widths`)."""
+    return " or ".join(str(cells) for cells in _row_widths(width))
+
+
+def _table_rows(text: str):
+    """Yield ``(number, cells, width)`` for every table row in ``text``.
+
+    ``width`` is the width of the claims table the row is taken to belong
+    to, and 0 when the row is not under a recognised claims header: a row
+    counts as a claim only under a claims header, with one of the widths
+    that header allows (`_row_widths`), and before the first line that is
+    not a table row. The readers of this module share this one walk, so none
+    of them can disagree with another about where the table ends.
+
+    A claims header has exactly five columns, or four that name the agent,
+    the date and the scope (`_claims_header_width`). Every reader takes the
+    owner, the date, the scope and the branch from fixed positions, so a
+    table of another width is not a table any of them can evaluate: read
+    positionally, its fourth cell (a status, say) would be taken for the
+    scope.
+    """
     width = 0
     lines = text.splitlines()
     for number, line in enumerate(lines, 1):
@@ -76,48 +151,240 @@ def parse_claims_strict(collab: Path) -> list[dict]:
         if not line.startswith("|"):
             width = 0
             continue
-        # Remove only the outer delimiters; preserve empty edge cells.
-        body = line[1:-1] if line.endswith("|") else line[1:]
-        cells = [cell.strip() for cell in body.split("|")]
+        cells = _split_row(line)
         if cells[0].lower() == "chunk/wo":
-            if len(cells) < 4 or (width and len(cells) != width):
-                raise ClaimLookupError(f"CLAIM_TABLE_MALFORMED: header at line {number}")
-            width = len(cells)
+            header = _claims_header_width(cells)
+            if header is None:
+                raise ClaimLookupError(
+                    f"CLAIM_TABLE_MALFORMED: claims header at line {number} has "
+                    f"{len(cells)} cells, expected 5, or 4 that name Agent, "
+                    "Claimed and Scope")
+            width = header
             continue
         if cells[0].lower() == "lane":
             # A different table needs a matching separator, not just a Lane cell.
             separator = lines[number].strip() if number < len(lines) else ""
             if separator.startswith("|") and separator.endswith("|"):
-                separator_cells = [cell.strip() for cell in separator[1:-1].split("|")]
+                separator_cells = _split_row(separator)
                 if len(separator_cells) == len(cells) and all(
-                        re.fullmatch(r":?-+:?", cell) for cell in separator_cells):
+                        _SEP_CELL.fullmatch(cell) for cell in separator_cells):
                     width = 0
                     continue
+        yield number, cells, width
+
+
+def _parse_claims_strict_text(text: str) -> list[dict]:
+    """Parse the exact already-decoded snapshot; no filesystem access."""
+    claims: list[dict] = []
+    for _number, cells, width in _table_rows(text):
         if not width:
             continue
-        if len(cells) != width:
+        if len(cells) not in _row_widths(width):
             raise ClaimLookupError(
-                f"CLAIM_TABLE_MALFORMED: line {number}, expected {width} cells, got {len(cells)}")
-        if all(re.fullmatch(r":?-+:?", cell) for cell in cells):
+                f"CLAIM_TABLE_MALFORMED: line {_number}, expected "
+                f"{_expected_cells(width)} cells, got {len(cells)}")
+        if all(_SEP_CELL.fullmatch(cell) for cell in cells):
             continue
         if cells[0].startswith("_"):
             continue
         claims.append({
             "chunk": cells[0], "agent": cells[1], "claimed": cells[2],
-            "scope": cells[3], "branch": cells[4] if width > 4 else "",
+            "scope": cells[3], "branch": cells[4] if len(cells) > 4 else "",
         })
     return claims
+
+
+_DONE_MARKER = re.compile(r"^\u2705\s+(?:\*\*)?DONE\s+\d{4}-\d{2}-\d{2}:")
+
+
+def live_claims(claims: list[dict]) -> list[dict]:
+    """The claims that are still in force: neither a `_`-prefixed placeholder
+    nor a row carrying the exact dated historical marker.
+
+    Retired = `_`-prefixed placeholder (the reader's own rule) or the exact
+    dated marker `✅ DONE YYYY-MM-DD:` / `✅ **DONE YYYY-MM-DD:` (the two forms
+    found in COLLAB.md). A bracketed `[**]` is NOT a historical form and does
+    NOT release. Branch spelling (`*-done`), lowercase "done", a scope of
+    `done`, or DONE without a date are NOT release: nothing about a row
+    releases it but the row's own id.
+
+    Defined once. The entry gate, the claim writer's authority read and the
+    edit hook all read through it, so none of them can release a row that
+    another still holds.
+    """
+    live = []
+    for claim in claims:
+        chunk = str(claim.get("chunk", "")).strip()
+        if chunk.startswith("_") or _DONE_MARKER.match(chunk):
+            continue
+        live.append(claim)
+    return live
+
+
+def _claim_shaped(cells: list[str]) -> bool:
+    """Whether table cells have the shape of a claim row, whichever table
+    they sit in: five cells and a task id (one word) in the first.
+
+    The other cells are not looked at. The second is the owner of a claim,
+    the third the date it was taken and the fourth its scope, and a row is a
+    claim whatever they hold: an ISO date, nothing, ``today`` (the spelling
+    the entry gate itself suggests), a typo, or no owner and no scope at
+    all. Recognising only some of these left a hand-typed row outside the
+    table unreported, and the scope it claimed was granted (K11). A separator
+    row is not a claim row.
+    """
+    if len(cells) != 5 or cells[0].startswith("_"):
+        return False
+    if any(character.isspace() for character in cells[0]):
+        return False
+    return not all(_SEP_CELL.fullmatch(cell) for cell in cells)
+
+
+def _resumed_row(rows: list, lines: list[str]) -> int | None:
+    """The number of the first row of a table that resumes the claims table
+    right after a line typed inside it, or None.
+
+    ``rows`` is what `_table_rows` yielded for ``lines``. The claims table
+    ends at its last row. When the line after a row is neither a row nor
+    blank, it was typed inside the table: a note, a conflict marker. A table
+    row on the very next line is the table continuing after that line, and
+    the strict reader counts none of its rows, whatever their cells hold:
+    four, six, no owner, no scope. No shape can be recognised there. The
+    Lanes table may follow the claims table; its header is not a resumed
+    row.
+    """
+    for row, following in zip(rows, rows[1:]):
+        if (not row[2] or following[2] or following[1][0].lower() == "lane"
+                or following[0] != row[0] + 2):
+            continue
+        typed = lines[row[0]].strip()
+        # The line between the two rows. A Lane header is a row of its own
+        # table: the Lanes table may follow the claims table directly.
+        if typed and not typed.startswith("|"):
+            return following[0]
+    return None
+
+
+def _edited_header_number(lines: list[str]) -> int | None:
+    """The number of a claims header whose spelling was edited, or None.
+
+    The strict reader finds the claims table by the exact spelling of its
+    header cell. A space typed into that cell leaves every row of the table
+    outside the recognised table, and a row of four or six cells there has
+    no shape the content check can recognise.
+    """
+    for number, line in enumerate(lines, 1):
+        stripped = line.strip()
+        if not stripped.startswith("|"):
+            continue
+        first = _split_row(stripped)[0]
+        if first.lower() != "chunk/wo" and _name(first) == "chunkwo":
+            return number
+    return None
+
+
+def claims_table_defects(text: str,
+                         table: str = "the accepted claims table") -> list[str]:
+    """Reasons why a COLLAB.md must not be read as "no claims".
+
+    The strict reader finds the claims table by the exact spelling of its
+    header and ends it at the first line that is not a table row. That is
+    right for a healthy document and silent for a damaged one: a merge
+    conflict marker, one edited header cell or one stray line inside the
+    table leaves every claim after it outside the recognised table, and the
+    reader returns the rows it still sees without a word about the rest.
+    This check tells the two apart. It only reports; the caller decides what
+    to do with a report.
+
+    A row outside the table is reported by its shape (five cells and a task
+    id), wherever it lies. A row of another shape is reported by its place:
+    a table that resumes the claims table right after a line typed inside
+    it, and a table under a claims header whose spelling was edited.
+
+    ``table`` names the table in the report: the accepted line's by default,
+    or ``"the checkout's claims table"`` for a reader of the working copy.
+
+    A claims header of another width is reported too. The writer, the entry
+    gate and the hook read the table strictly before they call this, and the
+    strict reader refuses such a header first, so they do not see that
+    report. It is here for a caller that comes without the strict read.
+    """
+    defects: list[str] = []
+    lines = text.splitlines()
+    for number, line in enumerate(lines, 1):
+        stripped = line.strip()
+        if stripped.startswith("<<<<<<< ") or stripped.startswith(">>>>>>> "):
+            defects.append(f"{table} carries a merge-conflict marker at line {number}")
+    # Row by row, not by comparing totals: rows that are still counted can
+    # outnumber the ones that were dropped.
+    try:
+        rows = list(_table_rows(text))
+    except ClaimLookupError as exc:
+        # A claims header of another width: no row under it can be evaluated.
+        return defects + [f"{table} cannot be read as a claims table: {exc}"]
+    outside = [number for number, cells, width in rows
+               if not width and _claim_shaped(cells)]
+    if outside:
+        defects.append(
+            f"{len(outside)} claim-shaped row(s) in {table} lie "
+            f"outside a recognised claims table (first at line {outside[0]})")
+    resumed = _resumed_row(rows, lines)
+    if resumed is not None:
+        defects.append(
+            f"{table} resumes at line {resumed} after a line typed inside it; "
+            "the rows there are not read")
+    edited = _edited_header_number(lines)
+    if edited is not None:
+        defects.append(
+            f"{table} has a claims header at line {edited} that is not spelled "
+            "`Chunk/WO`; the rows under it are not read")
+    return defects
 
 
 def _scope_items(raw: str) -> list[str]:
     return [part.strip() for part in re.split(r"[;,]", raw) if part.strip()]
 
 
+#: Environment variables that move a Git command to another repository, make
+#: it read this one through another object store, or change which repository
+#: is found from a directory that is not one. Every git process that reads
+#: the claims must describe the repository at the given root and nothing
+#: else, so a child git process inherits none of them. Three of them were
+#: shown to move the authority read when inherited (GIT_DIR, GIT_COMMON_DIR,
+#: GIT_OBJECT_DIRECTORY; S1o, K9), and GIT_DIR moved the branch checks of
+#: the writer (K21), the branch list of the entry gate, the generation of a
+#: claim and the place of the writer's lock (K26). The others are removed on
+#: the same principle: no value was found that makes them matter.
+#: The readers are the writer, the entry gate, the canonical reader and the
+#: hook, and this is the environment of their git processes. Three other
+#: git processes of the package are not theirs and keep the caller's
+#: environment: `agent_claims._canonical_repo_root`, which only decides
+#: where the TTL cache file lives, and two of the review pipeline
+#: (`conductor/pipeline.py`, `conductor/review_bridge.py`), which read no
+#: claim.
+GIT_REDIRECTS = frozenset({
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE",
+    "GIT_REPLACE_REF_BASE", "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM", "GIT_PREFIX", "GIT_IMPLICIT_WORK_TREE",
+})
+
+
+def git_environment() -> dict:
+    """The child-process environment of every git process that reads the
+    claims."""
+    env = {key: value for key, value in os.environ.items() if key not in GIT_REDIRECTS}
+    # A replace ref makes git serve another object in place of a committed
+    # one. What is committed is what is read.
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
+    return env
+
+
 def _git(repo_root: Path, *args: str) -> str:
     try:
         proc = subprocess.run(
             ["git", *args], cwd=str(repo_root), capture_output=True, text=True,
-            encoding="utf-8", errors="replace", timeout=15,
+            encoding="utf-8", errors="replace", timeout=15, env=git_environment(),
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise ClaimLookupError(f"GIT_UNAVAILABLE: {exc}") from None
@@ -317,10 +584,14 @@ def _read_canonical_claim(repo_root: Path | str, task_id: str, *, strict: bool) 
 
 
 def list_branches(repo_root: Path) -> list[str]:
+    """The branches of the repository at ``repo_root``, whatever git
+    variables the caller inherited (a `GIT_DIR` of another repository made
+    the entry gate look there)."""
     try:
         out = subprocess.run(
             ["git", "branch", "--format=%(refname:short)"],
             capture_output=True, text=True, timeout=15, cwd=str(repo_root),
+            env=git_environment(),
         )
     except (OSError, subprocess.SubprocessError):
         return []
