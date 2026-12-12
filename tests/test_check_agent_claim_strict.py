@@ -1790,3 +1790,152 @@ def test_hook_fails_closed_when_a_directory_on_the_way_cannot_be_asked(tmp_path)
     assert r.returncode == 2, r.stderr
     assert "DURABLE_CLAIMS_UNREADABLE" in r.stderr, r.stderr
     assert "cannot be determined" in r.stderr, r.stderr
+
+
+@pytest.mark.skipif(os.sep == "\\", reason="a backslash is no character of a name there")
+def test_a_backslash_in_a_name_is_a_character_and_not_a_separator(tmp_path):
+    """Where a backslash does not separate directories it is a character of
+    a name, and `..\\x.py` is a file of the workspace. The guard that keeps
+    a scope from a path outside the workspace replaced every backslash by a
+    slash first, read that name as a parent path, and let the edit through
+    beside a live claim on `**` and on `*.py` (exit 0, where exit 2 was
+    answered before the guard): a grant inside a claim, brought in by the
+    round-16 fix (security round 17, P2)."""
+    module = _hook_module()
+    assert module._scope_covers("**", "..\\x.py") is True
+    assert module._scope_covers("*.py", "..\\x.py") is True
+    # The guard itself still holds: a path outside matches no scope.
+    assert module._scope_covers("*.py", "../outside/file.py") is False
+    assert module._scope_covers("**", "/outside/file.py") is False
+
+    for scope in ("**", "*.py"):
+        repo = tmp_path / scope.replace("*", "x").replace(".", "_")
+        _repository_with_row(
+            repo, f"| T-12 | other_agent | 2026-12-01 | {scope} | main |\n")
+        r = _hook_in(repo, tmp_path, file_path="..\\x.py")
+        assert r.returncode == 2, (scope, r.stderr)
+        assert "DURABLE CLAIM COLLISION" in r.stderr, (scope, r.stderr)
+        assert "other_agent" in r.stderr, (scope, r.stderr)
+
+
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: 1)() == 0,
+                    reason="root may ask any directory")
+def test_hook_fails_closed_when_the_landing_cannot_be_reached_at_all(tmp_path):
+    """The directory that cannot be asked can sit further from the landing
+    than one level: two levels above it, or above the nested repository.
+    The first existing directory could not even be located then, that
+    failure was answered as no nested repository, and the live claim of the
+    repository under it was not read (exit 0; security round 17, P2).
+    Unknown is no permission: exit 2, the cause named."""
+    a, b, _ = _three_level_repositories(
+        tmp_path, "| T-11 | other_agent | 2026-12-01 | ** | main |\n")
+    locked = b / "locked"
+    (locked / "C").mkdir(parents=True)
+    (locked / "C" / "x.py").write_text("x\n", encoding="utf-8")
+    locked.chmod(0o000)
+    try:
+        r = _hook_in(a, tmp_path, file_path="vendor/B/locked/C/x.py")
+    finally:
+        locked.chmod(0o700)
+    assert r.returncode == 2, r.stderr
+    assert "DURABLE_CLAIMS_UNREADABLE" in r.stderr, r.stderr
+    assert "cannot be determined" in r.stderr, r.stderr
+
+
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: 1)() == 0,
+                    reason="root may ask any directory")
+def test_hook_fails_closed_when_the_unreadable_directory_is_above_the_nested_repository(tmp_path):
+    """The other place the first existing directory cannot be located: the
+    directory that cannot be asked holds the nested repository itself. The
+    walk never began, the failure was answered as no nested repository, and
+    the live claim of the repository under it was not read (exit 0;
+    security round 17, P2). Exit 2, the cause named."""
+    d = tmp_path / "D"
+    _repository_with_row(d, None)
+    (d / "vendor" / "lock").mkdir(parents=True)
+    _repository_with_row(
+        d / "vendor" / "lock" / "C",
+        "| T-11 | other_agent | 2026-12-01 | ** | main |\n")
+    (d / "vendor" / "lock" / "C" / "x.py").write_text("x\n", encoding="utf-8")
+    (d / "vendor" / "lock").chmod(0o000)
+    try:
+        r = _hook_in(d, tmp_path, file_path="vendor/lock/C/x.py")
+    finally:
+        (d / "vendor" / "lock").chmod(0o700)
+    assert r.returncode == 2, r.stderr
+    assert "DURABLE_CLAIMS_UNREADABLE" in r.stderr, r.stderr
+    assert "cannot be determined" in r.stderr, r.stderr
+
+
+def test_hook_reads_a_nested_repository_under_another_case_of_the_workspace(tmp_path):
+    """The nested repositories of a landing were looked for only when the
+    landing was inside the workspace as both are spelled. On a filesystem
+    that does not distinguish case, a working directory or an absolute path
+    typed in another case than the disk spells it failed that test: the
+    nested repository was never looked for and its live claim was not read
+    (exit 0; security round 17, P2)."""
+    a = tmp_path / "outer"
+    _repository_with_row(a, None)
+    (a / "vendor").mkdir()
+    _repository_with_row(
+        a / "vendor" / "B",
+        "| T-12 | other_agent | 2026-12-01 | scripts/lib/** | main |\n")
+    probe = a / "CaseProbe"
+    probe.mkdir()
+    try:
+        same = os.path.samefile(probe, a / "CASEPROBE")
+    except OSError:
+        same = False
+    probe.rmdir()
+    if not same:
+        pytest.skip("the filesystem here distinguishes case in file names")
+    typed = a.with_name(a.name.upper())
+    (a / "work").mkdir()
+
+    # The working directory the payload reports, typed in another case.
+    r = _hook_in(a, tmp_path, payload_cwd=str(typed),
+                 file_path="vendor/B/scripts/lib/foo.py")
+    assert r.returncode == 2, r.stderr
+    assert "DURABLE CLAIM COLLISION" in r.stderr, r.stderr
+    assert "other_agent" in r.stderr, r.stderr
+
+    # An absolute path whose part inside the workspace is typed in another case.
+    r = _hook_in(a / "work", tmp_path, file_path=str(
+        typed / "vendor" / "B" / "scripts" / "lib" / "foo.py"))
+    assert r.returncode == 2, r.stderr
+    assert "DURABLE CLAIM COLLISION" in r.stderr, r.stderr
+    assert "other_agent" in r.stderr, r.stderr
+
+
+def test_hook_reads_a_nested_repository_for_a_lexical_landing_in_the_same_repository(tmp_path):
+    """The lexical file was asked for its nested repositories only when it
+    landed in another repository than the resolved path. It can land in
+    another place of the same one: with `A/vendor/B/link` pointing at
+    `A/other`, `vendor/B/link/../x.py` resolves to `A/x.py` and is written
+    into B. Both landings have A as their repository, so B was never asked
+    and its live claim was not read (exit 0; security round 17, P2)."""
+    a = tmp_path / "A"
+    _repository_with_row(a, None)
+    (a / "vendor").mkdir()
+    b = a / "vendor" / "B"
+    _repository_with_row(b, "| T-12 | other_agent | 2026-12-01 | ** | main |\n")
+    (a / "other").mkdir()
+    (b / "link").symlink_to(a / "other", target_is_directory=True)
+
+    r = _hook_in(a, tmp_path, file_path="vendor/B/link/../x.py")
+    assert r.returncode == 2, r.stderr
+    assert "DURABLE CLAIM COLLISION" in r.stderr, r.stderr
+    assert "other_agent" in r.stderr, r.stderr
+
+    # The same through a link into a directory that lies in no repository.
+    plain = tmp_path / "plain"
+    (plain / "sub").mkdir(parents=True)
+    (b / "link3").symlink_to(plain / "sub", target_is_directory=True)
+    r = _hook_in(a, tmp_path, file_path="vendor/B/link3/../x.py")
+    assert r.returncode == 2, r.stderr
+    assert "DURABLE CLAIM COLLISION" in r.stderr, r.stderr
+
+    # A lexical landing that is the resolved one, outside every claim.
+    r = _hook_in(a, tmp_path, file_path="other/../x.py")
+    assert r.returncode == 0, r.stderr
+    assert "COLLISION" not in r.stderr, r.stderr

@@ -294,31 +294,49 @@ def _nested_workspaces(file_path: str, outer: Path) -> list[Path]:
     each repository between it and the path reads its own. The repositories
     are found from the landing's directory up to ``outer`` by the `.git`
     entry every checkout has (a directory, or a file for a submodule or a
-    worktree); ``outer`` itself is not returned. A directory on the way
-    that cannot be asked raises: which repositories hold the path is then
-    unknown, and unknown is no permission.
+    worktree); ``outer`` itself is not returned, and nothing above it is
+    looked at. ``outer`` is told from the directories above the landing by
+    the files themselves, so a workspace typed in another case, or through
+    another mount point, is still found; a landing that is not inside it
+    is in no repository inside it. A directory that cannot be asked, or a
+    landing whose first existing directory cannot be located, raises:
+    which repositories hold the path is then unknown, and unknown is no
+    permission.
     """
     landing = Path(_landing_path(file_path, outer))
     try:
-        if not _inside(landing, outer):
-            return []
         current = _nearest_existing_directory(landing).resolve()
         root = outer.resolve()
-        current.relative_to(root)
-    except (OSError, RuntimeError, ValueError):
-        return []
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise DurableClaimsUnavailable(
+            f"the repository of the path cannot be determined: "
+            f"{landing} cannot be reached: {exc}") from exc
+    on_the_way: list[Path] = []
+    node = current
+    while not _same_directory(node, root):
+        on_the_way.append(node)
+        if node == node.parent:
+            return []
+        node = node.parent
     roots: list[Path] = []
-    while current != root:
+    for directory in on_the_way:
         try:
-            nested = (current / ".git").exists()
+            nested = (directory / ".git").exists()
         except OSError as exc:
             raise DurableClaimsUnavailable(
                 f"the repository of the path cannot be determined: "
-                f"{current} cannot be asked: {exc}") from exc
+                f"{directory} cannot be asked: {exc}") from exc
         if nested:
-            roots.append(current)
-        current = current.parent
+            roots.append(directory)
     return roots
+
+
+def _same_directory(one: Path, other: Path) -> bool:
+    """Whether two spellings name one directory, by the files themselves."""
+    try:
+        return os.path.samefile(one, other)
+    except OSError:
+        return False
 
 
 def _nested_collision(file_path: str, agent: str, outer: Path
@@ -409,14 +427,17 @@ def _scope_covers(scope: str, rel: str, root: Path | None = None) -> bool:
     A path outside the workspace is returned by `_relative_path` as
     spelled; it matches no scope here. `fnmatch` lets `*` cross `/`, and a
     path claim `*.py` matched an absolute outside path before this guard:
-    a false deny, no false grant.
+    a false deny, no false grant. A backslash is read as a separator only
+    on a platform that uses it as one. Elsewhere it is a character of a
+    name: `..\\x.py` is a file, and reading it as a parent path let an
+    edit beside a live claim through.
     """
     from fnmatch import fnmatchcase
 
     from conductor.bridge import _scope_pattern
     from conductor.state import _scope_items
 
-    raw = rel.replace("\\", "/")
+    raw = rel.replace("\\", "/") if os.sep == "\\" else rel
     if os.path.isabs(raw) or raw == ".." or raw.startswith("../"):
         return False
     literal = unicodedata.normalize("NFC", rel).casefold()
@@ -626,6 +647,11 @@ def main() -> int:
         # nested one next, the nearest first; a collision in any denies.
         if collision is None:
             collision = _nested_collision(landing, me, workspace_root)
+        # The lexical file can lie in another place of the same repository:
+        # with `A/vendor/B/link` pointing at `A/other`, `vendor/B/link/../x.py`
+        # is written into B. B is asked for that file too.
+        if collision is None and lexical != landing:
+            collision = _nested_collision(lexical, me, workspace_root)
         if collision is None and lexical_root != workspace_root:
             lexical_path = _spelled_relative_path(lexical, lexical_root)
             if lexical_path is not None:
