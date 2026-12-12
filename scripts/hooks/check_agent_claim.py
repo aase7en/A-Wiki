@@ -138,11 +138,13 @@ def _spelled_directory(data: dict) -> Path:
     """The working directory the payload reports, as it is spelled. A
     harness that joins it with a relative path and removes the dots without
     resolving anything writes the file this spelling names. Through a link
-    that is another file than the one the filesystem resolves it to."""
+    that is another file than the one the filesystem resolves it to. A
+    relative directory is made absolute without removing its dots: spelled
+    `lk/..`, it is that, and not the directory it names."""
     cwd = data.get("cwd") if isinstance(data, dict) else None
     if not (isinstance(cwd, str) and cwd.strip()):
         return REPO_ROOT
-    return Path(cwd) if Path(cwd).is_absolute() else Path(os.path.abspath(cwd))
+    return Path(cwd) if Path(cwd).is_absolute() else Path(os.path.join(os.getcwd(), cwd))
 
 
 def _reported_workspace(data: dict) -> tuple[Path, bool]:
@@ -348,6 +350,21 @@ def _same_directory(one: Path, other: Path) -> bool:
         return os.path.samefile(one, other)
     except OSError:
         return False
+
+
+def _scope_spelling(file_path: str, root: Path) -> str | None:
+    """The path of one file as a scope spells it: relative to the repository
+    it lies in. As spelled when that can be told from here; else as it
+    resolves, for a file that reaches its repository through a link. None
+    for a file outside that repository."""
+    spelled = _spelled_relative_path(file_path, root)
+    if spelled is not None:
+        return spelled
+    resolved = _relative_path(file_path, root)
+    if (resolved and not os.path.isabs(resolved) and resolved != ".."
+            and not resolved.startswith("../")):
+        return resolved
+    return None
 
 
 def _nested_collision(file_path: str, agent: str, outer: Path
@@ -626,6 +643,26 @@ def main() -> int:
         lexical_differs = lexical != spelled_landing
         lexical_root = _workspace_for(
             lexical, reported, reported_is_repository)
+        # A third file: the resolved directory with the dots removed. A
+        # harness that resolves the reported directory first, and then
+        # removes the dots, writes it. It can lie in another repository than
+        # the kernel's file does.
+        kernel_lexical = os.path.normpath(landing)
+        kernel_lexical_root = _workspace_for(
+            kernel_lexical, reported, reported_is_repository)
+        # Every file the edit can write, each as a session claim spells a
+        # scope: relative to the repository it lies in. Asked for the
+        # kernel's file alone, a session claim on a file a lexical spelling
+        # writes was not seen.
+        session_spellings = [relative_path]
+        for candidate, root in ((kernel_lexical, kernel_lexical_root),
+                                (lexical, lexical_root)):
+            if (candidate is kernel_lexical and kernel_lexical == landing) or (
+                    candidate is lexical and not lexical_differs):
+                continue
+            spelled = _scope_spelling(candidate, root)
+            if spelled and spelled not in session_spellings:
+                session_spellings.append(spelled)
     except Exception as exc:
         # A path this hook cannot evaluate: denied, with the reason. It
         # raised out of the hook instead (a NUL byte in the path, say), and
@@ -639,10 +676,15 @@ def main() -> int:
         )
         return 2
 
-    try:
-        other = ac.collision(relative_path, agent=me) if ac is not None else None
-    except Exception:
-        other = None
+    other = None
+    if ac is not None:
+        for spelling in session_spellings:
+            try:
+                other = ac.collision(spelling, agent=me)
+            except Exception:
+                other = None
+            if other:
+                break
 
     if other:
         # The edit lands inside a live session claim of another agent:
@@ -684,15 +726,31 @@ def main() -> int:
         # both questions below. Read per question, an edit on a shared
         # surface without a claim of its own cost two reads of each source.
         claims = _durable_claims(workspace_root)
-        collision = _durable_collision(
-            landing, me, workspace_root, claims,
-            spelled=_spelled_relative_path(landing, workspace_root))
+        # The kernel's file, as the filesystem resolves it. The same file with
+        # the dots removed is answered for below, in the repository it lies
+        # in; asked of this table here as well, it was asked for twice.
+        collision = _durable_collision(landing, me, workspace_root, claims)
         # A repository inside the workspace keeps its own live claims: a
         # path in a vendor checkout or a submodule is governed by every
         # repository it lies in. The outer table is asked first and each
         # nested one next, the nearest first; a collision in any denies.
         if collision is None:
             collision = _nested_collision(landing, me, workspace_root)
+        # The third reading, the resolved directory with the dots removed, is
+        # answered for where it lies, as the other two are: the table of its
+        # repository, then the repositories between them. It was asked of the
+        # workspace's table only, and of no nested repository: a file of
+        # theirs was granted, and so was a file of another repository, when
+        # the kernel's file lies outside every one and the reported
+        # directory is a link into a nested repository.
+        if collision is None and kernel_lexical != landing:
+            kernel_lexical_claims = (claims if kernel_lexical_root == workspace_root
+                                     else _durable_claims(kernel_lexical_root))
+            collision = _durable_collision(
+                kernel_lexical, me, kernel_lexical_root, kernel_lexical_claims,
+                spelled=_spelled_relative_path(kernel_lexical, kernel_lexical_root))
+            if collision is None:
+                collision = _nested_collision(kernel_lexical, me, kernel_lexical_root)
         # The lexical file can lie in another place than the resolved one:
         # with `A/vendor/B/link` pointing at `A/other`, `vendor/B/link/../x.py`
         # is written into B; with the reported directory a link to

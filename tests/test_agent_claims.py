@@ -11,6 +11,7 @@ down the gate.
 """
 from __future__ import annotations
 
+import json
 import sys
 import time
 from pathlib import Path
@@ -241,3 +242,66 @@ class TestDurability:
         import inspect
         src = inspect.getsource(ac._write)
         assert "os.replace" in src or "Path.replace" in src
+
+
+class TestDamagedEntries:
+    """A derived store is a cache and must never wedge the repository: a store
+    that is no JSON is read as empty. One damaged ENTRY wedged it in a
+    quieter way: reading the store raised, every consumer saw no claim at
+    all, and a live reconciled row behind the damaged entry was hidden
+    (security round 20, P2). A damaged entry is passed over now and the rows
+    around it are read. Two more readings of a row were wrong: a scope typed
+    as one string was iterated character by character, and its `*` covered
+    every file (a false deny); and the caller's name was compared with case,
+    so the holder's own claim denied the holder (both P3)."""
+
+    def _store(self, tmp_path, claims):
+        (tmp_path / "agent-claims.json").write_text(
+            json.dumps({"claims": claims}), encoding="utf-8")
+
+    def test_a_damaged_entry_does_not_hide_a_live_reconciled_row(self, tmp_path):
+        row = _reconciled(agent="zcode", scope=["src/**"], goal="a-flow")
+        self._store(tmp_path, [1, row])
+        hit = ac.collision("src/x.py", agent="claude")
+        assert hit and hit["agent"] == "zcode", hit
+        assert ac.collision("docs/x.md", agent="claude") is None
+        assert [c["id"] for c in ac.live()] == [row["id"]]
+
+    def test_a_row_whose_lease_is_not_a_number_is_not_live(self, tmp_path):
+        # A lease `float()` can read is live, a number in quotes included;
+        # one it cannot read is that of a damaged row.
+        row = _reconciled(agent="zcode", scope=["src/**"], goal="a-flow")
+        row["lease_until"] = "soon"
+        self._store(tmp_path, [row])
+        assert ac.live() == []
+        assert ac.collision("src/x.py", agent="claude") is None
+
+    def test_a_scope_typed_as_one_string_is_one_item(self, tmp_path):
+        row = _reconciled(agent="zcode", scope=["src/**"], goal="a-flow")
+        row["scope"] = "src/**"
+        self._store(tmp_path, [row])
+        assert ac.collision("src/x.py", agent="claude")
+        assert ac.collision("README.md", agent="claude") is None
+
+    def test_a_scope_typed_as_a_mapping_is_read_by_its_keys(self, tmp_path):
+        # Iteration always read it so; a claim that protected its files by
+        # that accident keeps protecting them.
+        row = _reconciled(agent="zcode", scope=["src/**"], goal="a-flow")
+        row["scope"] = {"src/**": 1}
+        self._store(tmp_path, [row])
+        assert ac.collision("src/x.py", agent="claude")
+        assert ac.collision("README.md", agent="claude") is None
+
+    def test_an_item_of_a_scope_that_is_not_text_is_not_a_pattern(self, tmp_path):
+        # The writer refuses such an item; the store is written as a damaged one.
+        row = _reconciled(agent="zcode", scope=["src/**"], goal="a-flow")
+        row["scope"] = ["src/**", 1]
+        self._store(tmp_path, [row])
+        assert ac.collision("src/x.py", agent="claude")
+        assert ac.collision("README.md", agent="claude") is None
+
+    def test_the_caller_is_recognised_in_any_case(self, tmp_path):
+        _reconciled(agent="Reviewer", scope=["src/**"], goal="mine")
+        assert ac.collision("src/x.py", agent="reviewer") is None
+        assert ac.collision("src/x.py", agent="REVIEWER") is None
+        assert ac.collision("src/x.py", agent="zcode")

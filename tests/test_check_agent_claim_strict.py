@@ -2252,3 +2252,135 @@ def test_hook_answers_for_an_edit_in_a_checkout_a_reported_directory_holds(tmp_p
                  extra_env=env)
     assert r.returncode == 0, r.stderr
     assert "COLLISION" not in r.stderr, r.stderr
+
+
+# ------------------------------------------ review round 20 (#102 A1, 1d7b628ad)
+
+
+def _session_claim_on(tmp_path: Path, *scope: str) -> dict:
+    """The environment of one run of the hook with a live session claim of
+    another agent on `scope`, and no durable claim anywhere."""
+    row = {"id": "abc123def456", "agent": "other_agent", "session_id": "s",
+           "scope": list(scope), "goal": "the goal", "phase": "implement",
+           "task_id": "T-1", "generation": 1, "ownership_state": "RECONCILED",
+           "authority_role": "derived_same_machine_cache", "started_ts": 1,
+           "heartbeat_ts": 1, "lease_until": 9999999999}
+    store = tmp_path / "session-store.json"
+    store.write_text(json.dumps({"claims": [row]}), encoding="utf-8")
+    return {"AWIKI_CLAIMS_STORE": str(store)}
+
+
+def test_hook_counts_a_reported_directory_spelled_with_dots_as_it_is_spelled(tmp_path):
+    """A reported directory is spelled as a harness spells it, dots included.
+    Spelled relatively, the dots were removed from it before the path was
+    joined to it: `lk/..` became the directory itself, the join carried no
+    dots, and the lexical file was never asked for. With `A/lk` a link to
+    `A/sub/deep` and A claiming `x.py`, a harness that removes the dots
+    lexically writes `A/x.py`, and the hook answered exit 0 (the same
+    directory spelled absolutely: exit 2; a regression of round 19, security
+    round 20, P2)."""
+    a = tmp_path / "A"
+    _repository_with_row(a, "| T-16 | other_agent | 2026-12-01 | x.py | main |\n")
+    (a / "sub" / "deep").mkdir(parents=True)
+    (a / "lk").symlink_to(a / "sub" / "deep", target_is_directory=True)
+
+    r = _hook_in(a, tmp_path, payload_cwd="lk/..", file_path="x.py")
+    assert r.returncode == 2, r.stderr
+    assert "DURABLE CLAIM COLLISION" in r.stderr and "other_agent" in r.stderr, r.stderr
+    # From where the link leads, the file is another one and is not claimed.
+    r = _hook_in(a, tmp_path, payload_cwd=str(a / "sub" / "deep"), file_path="../x.py")
+    assert r.returncode == 0, r.stderr
+
+    # Through a link into another repository, spelled from above it.
+    y = tmp_path / "Y"
+    _repository_with_row(y, "| T-16 | other_agent | 2026-12-01 | x.py | main |\n")
+    (a / "vendor").mkdir()
+    _repository_with_row(a / "vendor" / "B", None)
+    (y / "lb").symlink_to(a / "vendor" / "B", target_is_directory=True)
+    r = _hook_in(a, tmp_path, payload_cwd=f"../{y.name}/lb/..", file_path="x.py")
+    assert r.returncode == 2, r.stderr
+    assert "DURABLE CLAIM COLLISION" in r.stderr and "other_agent" in r.stderr, r.stderr
+
+
+def test_hook_answers_for_the_third_reading_in_the_repository_it_lies_in(tmp_path):
+    """A harness that resolves the reported directory and then removes the
+    dots writes a third file. Its path was asked of the table of the reported
+    repository only; landing in a repository nested in that one, it was not
+    asked there (exit 0; security round 20, P2). With `A/lkx` a link to
+    `A/sub/deep`, `../../vendor/B/link/../x.py` is `A/x.py` for the kernel
+    and `vendor/B/x.py` for that harness, inside a claim of B. Reported in a
+    link into B, the same dots make the kernel's file lie outside every
+    repository and the third reading `vendor/x.py`, inside a claim of A: the
+    third reading is answered for in the repository it lies in."""
+    a = tmp_path / "A"
+    _repository_with_row(a, "| T-16 | other_agent | 2026-12-01 | vendor/x.py | main |\n")
+    (a / "sub" / "deep").mkdir(parents=True)
+    (a / "other").mkdir()
+    (a / "vendor").mkdir()
+    _repository_with_row(
+        a / "vendor" / "B", "| T-16 | other_agent | 2026-12-01 | x.py | main |\n")
+    (a / "vendor" / "B" / "link").symlink_to(a / "other", target_is_directory=True)
+    (a / "lkx").symlink_to(a / "sub" / "deep", target_is_directory=True)
+
+    r = _hook_in(a, tmp_path, payload_cwd=str(a / "lkx"),
+                 file_path="../../vendor/B/link/../x.py")
+    assert r.returncode == 2, r.stderr
+    assert "DURABLE CLAIM COLLISION" in r.stderr and "other_agent" in r.stderr, r.stderr
+
+    # Reported in a link into a nested repository, the kernel's file can lie
+    # outside every repository, and the third reading in the outer one: it is
+    # answered for in the repository it lies in, not in the reported one.
+    y = tmp_path / "Y"
+    _repository_with_row(y, None)
+    (y / "lb").symlink_to(a / "vendor" / "B", target_is_directory=True)
+    r = _hook_in(y, tmp_path, payload_cwd=str(y / "lb"), file_path="link/../../x.py")
+    assert r.returncode == 2, r.stderr
+    assert "DURABLE CLAIM COLLISION" in r.stderr and "other_agent" in r.stderr, r.stderr
+
+
+def test_hook_asks_the_session_claims_for_every_file_the_edit_can_write(tmp_path):
+    """A session claim was asked for the kernel's file only. A lexical
+    spelling can write another file, and a live session claim on that file
+    was not seen (exit 0; security round 20, P2; older than this PR). Each
+    file the edit can write is asked for now."""
+    a = tmp_path / "A"
+    _repository_with_row(a, None)
+    (a / "sub" / "deep").mkdir(parents=True)
+    (a / "lk").symlink_to(a / "sub" / "deep", target_is_directory=True)
+    env = _session_claim_on(tmp_path, "x.py")
+
+    for kwargs in ({"file_path": "lk/../x.py"},
+                   {"payload_cwd": str(a / "lk"), "file_path": "../x.py"}):
+        r = _hook_in(a, tmp_path, extra_env=env, **kwargs)
+        assert r.returncode == 2, (kwargs, r.stderr)
+        assert "CLAIM COLLISION" in r.stderr and "DURABLE" not in r.stderr, (kwargs, r.stderr)
+    # Another file is in no claim.
+    r = _hook_in(a, tmp_path, file_path="lk/../y.py", extra_env=env)
+    assert r.returncode == 0, r.stderr
+
+
+def test_hook_reads_a_nested_repository_for_a_lexical_file_behind_a_reported_link(tmp_path):
+    """The file of the spelling that removes the dots can lie in a repository
+    nested in the reported one, behind a reported directory that is a link.
+    Since round 20 the resolved directory with the dots removed is answered
+    on its own, and that route asks the nested repositories for the spelling
+    above whenever the two files are one. They are not one here: the kernel's
+    file and the third reading lie in the reported repository B, and the
+    spelling above lands in C, a repository nested in B, where its claim is.
+    The mutation check found that no test proved that ask (round 20)."""
+    a = tmp_path / "A"
+    _repository_with_row(a, None)
+    (a / "vendor").mkdir()
+    b = a / "vendor" / "B"
+    _repository_with_row(b, None)
+    (b / "sub" / "deep").mkdir(parents=True)
+    (b / "vendor").mkdir()
+    c = b / "vendor" / "C"
+    _repository_with_row(c, "| T-16 | other_agent | 2026-12-01 | x.py | main |\n")
+    (b / "lkB").symlink_to(b / "sub" / "deep", target_is_directory=True)
+
+    # The kernel and the third reading write B/sub/vendor/C/x.py; the
+    # spelling that removes the dots writes B/vendor/C/x.py, in C.
+    r = _hook_in(a, tmp_path, payload_cwd=str(b / "lkB"), file_path="../vendor/C/x.py")
+    assert r.returncode == 2, r.stderr
+    assert "DURABLE CLAIM COLLISION" in r.stderr and "other_agent" in r.stderr, r.stderr

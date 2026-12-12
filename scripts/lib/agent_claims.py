@@ -119,9 +119,24 @@ def _write(data: dict[str, Any]) -> bool:
     return True
 
 
+def _is_live(c: Any, now: float) -> bool:
+    """Whether one entry of the store is a claim whose lease has not ended.
+
+    An entry that is no claim, or whose lease ``float()`` cannot read, is
+    passed over. Reading the store raised on it, so every consumer saw no
+    claim at all, and a live claim behind it was hidden.
+    """
+    if not isinstance(c, dict):
+        return False
+    try:
+        return float(c.get("lease_until", 0)) > now
+    except (TypeError, ValueError):
+        return False
+
+
 def _prune(data: dict[str, Any]) -> tuple[dict[str, Any], bool]:
     now = time.time()
-    kept = [c for c in data["claims"] if float(c.get("lease_until", 0)) > now]
+    kept = [c for c in data["claims"] if _is_live(c, now)]
     changed = len(kept) != len(data["claims"])
     data["claims"] = kept
     return data, changed
@@ -361,11 +376,34 @@ def _is_reconciled_cache(c: dict[str, Any]) -> bool:
     generation = c.get("generation")
     return (
         c.get("ownership_state") == "RECONCILED"
-        and bool((c.get("task_id") or "").strip())
+        and bool(str(c.get("task_id") or "").strip())
         and isinstance(generation, int)
         and not isinstance(generation, bool)
         and generation >= 1
     )
+
+
+def _scope_items(c: dict[str, Any]) -> list[str]:
+    """The patterns of one claim's scope. A scope typed as one string is one
+    item: iterated character by character, its ``*`` covered every file. A
+    scope typed as a mapping is read by its keys, as iteration always read
+    it, so a claim that protected its files keeps protecting them. An item
+    that is not text is no pattern."""
+    scope = c.get("scope")
+    if isinstance(scope, str):
+        return [scope]
+    if isinstance(scope, dict):
+        scope = list(scope)
+    if not isinstance(scope, (list, tuple, set, frozenset)):
+        return []
+    return [g for g in scope if isinstance(g, str)]
+
+
+def _is_own(c: dict[str, Any], agent: str) -> bool:
+    """Whether one claim is the caller's own. The name is compared without
+    case, as the durable table compares it."""
+    return (str(c.get("agent") or "").strip().casefold()
+            == str(agent or "").strip().casefold())
 
 
 def collision(file_path: str, agent: str) -> dict[str, Any] | None:
@@ -376,9 +414,9 @@ def collision(file_path: str, agent: str) -> dict[str, Any] | None:
     for c in live():
         if not _is_reconciled_cache(c):
             continue
-        if c.get("agent") == agent:
+        if _is_own(c, agent):
             continue
-        for g in c.get("scope") or []:
+        for g in _scope_items(c):
             if _matches(path, g):
                 return c
     return None
