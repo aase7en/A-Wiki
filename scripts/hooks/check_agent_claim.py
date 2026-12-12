@@ -645,15 +645,32 @@ def main() -> int:
         other = None
 
     if other:
-        mins = max(0, int((other["lease_until"] - __import__("time").time()) / 60))
+        # The edit lands inside a live session claim of another agent:
+        # denied. The claim is described as far as its row allows. Built
+        # from the fields of the row without a guard, a damaged row raised
+        # out of the hook (exit 1 and a traceback, which a harness may take
+        # as no block).
+        holder = other.get("agent") if isinstance(other, dict) else None
+        holder = holder if isinstance(holder, str) and holder else "another agent"
         sys.stderr.write(
-            f"🛑 CLAIM COLLISION — `{other['agent']}` กำลังทำงานบนไฟล์นี้อยู่\n\n"
+            f"🛑 CLAIM COLLISION — `{holder}` กำลังทำงานบนไฟล์นี้อยู่\n\n"
             f"  ไฟล์ที่จะแก้ : {file_path}\n"
-            f"  ผู้ถือ claim : {other['agent']}  (phase: {other['phase']}, เหลือ {mins} นาที)\n"
-            f"  เขากำลังทำ  : {other['goal']}\n"
-            f"  scope       : {', '.join(other['scope'])}\n\n"
+        )
+        try:
+            mins = max(0, int((other["lease_until"] - __import__("time").time()) / 60))
+            sys.stderr.write(
+                f"  ผู้ถือ claim : {holder}  (phase: {other['phase']}, เหลือ {mins} นาที)\n"
+                f"  เขากำลังทำ  : {other['goal']}\n"
+                f"  scope       : {', '.join(other['scope'])}\n\n"
+            )
+        except Exception as exc:
+            sys.stderr.write(
+                "  note        : the claim's row in the session store cannot be\n"
+                f"  described ({type(exc).__name__}: {exc}); the edit is denied all the same\n\n"
+            )
+        sys.stderr.write(
             f"ทางเลือก:\n"
-            f"  1. คุยก่อน  → MCP `bb_post` to=\"{other['agent']}\" บอกว่าจะแตะอะไร\n"
+            f"  1. คุยก่อน  → MCP `bb_post` to=\"{holder}\" บอกว่าจะแตะอะไร\n"
             f"  2. รอ       → MCP `claim_list` ดูว่าปล่อยหรือยัง\n"
             f"  3. แก้ที่อื่น → เลือกไฟล์ที่ไม่อยู่ใน scope เขา\n"
             f"  4. ถ้าแน่ใจว่าไม่ชน → HOOK_SKIP=check_agent_claim (บันทึกเหตุผลด้วย)\n\n"
@@ -676,20 +693,22 @@ def main() -> int:
         # nested one next, the nearest first; a collision in any denies.
         if collision is None:
             collision = _nested_collision(landing, me, workspace_root)
-        # The lexical file can lie in another place of the same repository:
+        # The lexical file can lie in another place than the resolved one:
         # with `A/vendor/B/link` pointing at `A/other`, `vendor/B/link/../x.py`
-        # is written into B. B is asked for that file too.
+        # is written into B; with the reported directory a link to
+        # `A/sub/deep`, `../x.py` is written into A itself. It is answered
+        # for where it lies, as the resolved file is: the table of its
+        # repository, then the repositories between them. Asked of the nested
+        # repositories only when it lay in the repository of the resolved
+        # file, a file of that repository's own table was granted.
         if collision is None and lexical_differs:
-            collision = _nested_collision(lexical, me, workspace_root)
-        if collision is None and lexical_root != workspace_root:
-            lexical_path = _spelled_relative_path(lexical, lexical_root)
-            if lexical_path is not None:
-                lexical_claims = _durable_claims(lexical_root)
-                collision = _durable_collision(
-                    lexical, me, lexical_root, lexical_claims,
-                    spelled=lexical_path)
-                if collision is None:
-                    collision = _nested_collision(lexical, me, lexical_root)
+            lexical_claims = (claims if lexical_root == workspace_root
+                              else _durable_claims(lexical_root))
+            collision = _durable_collision(
+                lexical, me, lexical_root, lexical_claims,
+                spelled=_spelled_relative_path(lexical, lexical_root))
+            if collision is None:
+                collision = _nested_collision(lexical, me, lexical_root)
     except DurableClaimsUnavailable as exc:
         # Durable authority that exists and cannot be evaluated: deny typed,
         # fail closed. The reason is the reader's, passed on as it is, so the

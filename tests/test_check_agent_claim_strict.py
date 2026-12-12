@@ -1249,9 +1249,12 @@ def test_hook_counts_a_relative_path_from_the_working_directory_the_payload_repo
                  payload_cwd=str(repo / "work"))
     assert r.returncode == 2, r.stderr
     assert "DURABLE CLAIM COLLISION" in r.stderr and "other_agent" in r.stderr, r.stderr
-    # From inside the published scope, a path without `..`. Counted from
-    # the top level of the repository it would be `lib/foo.py`, outside the
-    # scope, and allowed.
+    # From inside the published scope, a path without `..`. The directory
+    # exists: a reported directory that is no directory yet is a workspace
+    # of its own for the hook, and the path is counted from it either way.
+    # Counted from the top level of the repository this would be
+    # `lib/foo.py`, outside the scope, and allowed.
+    (repo / "scripts" / "lib").mkdir(parents=True)
     r = _hook_in(repo, tmp_path, file_path="lib/foo.py", payload_cwd=str(repo / "scripts"))
     assert r.returncode == 2, r.stderr
     assert "DURABLE CLAIM COLLISION" in r.stderr and "other_agent" in r.stderr, r.stderr
@@ -1395,6 +1398,22 @@ def test_hook_denies_the_path_a_lexically_resolving_harness_writes(tmp_path):
     r = _hook_in(repo, tmp_path, file_path="link/../docs/x.md")
     assert r.returncode == 0, r.stderr
     assert "COLLISION" not in r.stderr, r.stderr
+
+    # A third reading: a harness that resolves the reported directory first
+    # and then removes the dots. Reported in a link into the claimed
+    # directory, with a link inside the path that the dots cross, it writes
+    # `scripts/lib/foo.py`. The kernel writes `foo.py`, and so does a
+    # harness that removes the dots before resolving anything (round 19:
+    # that second reading answers for the first two spellings on its own,
+    # and this one is the proof of the statement that answers for the
+    # third).
+    (repo / "scripts" / "lib" / "deep").mkdir(parents=True)
+    (repo / "other").mkdir()
+    (repo / "scripts" / "lib" / "m").symlink_to(repo / "other", target_is_directory=True)
+    (repo / "lk").symlink_to(repo / "scripts" / "lib" / "deep", target_is_directory=True)
+    r = _hook_in(repo, tmp_path, payload_cwd=str(repo / "lk"), file_path="../m/../foo.py")
+    assert r.returncode == 2, r.stderr
+    assert "DURABLE CLAIM COLLISION" in r.stderr, r.stderr
 
 
 @pytest.mark.parametrize("spelled, other", [
@@ -2094,3 +2113,142 @@ def test_hook_fails_closed_when_reading_the_authority_raises_the_unexpected(tmp_
         {"tool_name": "Edit", "tool_input": {"file_path": "README.md"}, "cwd": str(repo)})))
     monkeypatch.setattr(mod, "_durable_claims", explode)
     assert mod.main() == 2
+
+
+# ------------------------------------------ review round 19 (#102 A1, 41433905e)
+
+
+def test_hook_answers_for_the_lexical_file_in_the_repository_it_lies_in(tmp_path):
+    """Since round 18 the lexical file is formed from the reported directory
+    as it is spelled. Landing in the repository of the resolved file, it was
+    asked of the nested repositories only. A harness that joins a directory
+    reached through a link without resolving it, and then removes the dots,
+    writes a file of that repository, and its own table was not asked for
+    that file (exit 0; security round 19, P2). The lexical file is answered
+    for where it lies, as the resolved one is: the table of its repository,
+    then the repositories between them."""
+    # The kernel writes sub/x.py; a harness that removes the dots writes x.py.
+    a = tmp_path / "A"
+    _repository_with_row(a, "| T-14 | other_agent | 2026-12-01 | x.py | main |\n")
+    (a / "sub" / "deep").mkdir(parents=True)
+    (a / "lk").symlink_to(a / "sub" / "deep", target_is_directory=True)
+    r = _hook_in(a, tmp_path, payload_cwd=str(a / "lk"), file_path="../x.py")
+    assert r.returncode == 2, r.stderr
+    assert "DURABLE CLAIM COLLISION" in r.stderr and "other_agent" in r.stderr, r.stderr
+    # From where the link leads, the file is another one and is not claimed.
+    r = _hook_in(a, tmp_path, payload_cwd=str(a / "sub" / "deep"), file_path="../x.py")
+    assert r.returncode == 0, r.stderr
+
+    # A nested repository reached through a link of its own.
+    (a / "vendor").mkdir()
+    b = a / "vendor" / "B"
+    _repository_with_row(b, "| T-14 | other_agent | 2026-12-01 | x.py | main |\n")
+    (b / "sub" / "deep").mkdir(parents=True)
+    (b / "lk").symlink_to(b / "sub" / "deep", target_is_directory=True)
+    r = _hook_in(a, tmp_path, payload_cwd=str(b / "lk"), file_path="../x.py")
+    assert r.returncode == 2, r.stderr
+    assert "DURABLE CLAIM COLLISION" in r.stderr, r.stderr
+
+    # Through two links into another repository: the spelling names a file there.
+    s = tmp_path / "S"
+    _repository_with_row(s, "| T-14 | other_agent | 2026-12-01 | sub/x.py | main |\n")
+    (s / "sub").mkdir()
+    t = tmp_path / "T"
+    _repository_with_row(t, None)
+    (s / "sub" / "w").symlink_to(t, target_is_directory=True)
+    (a / "lk9").symlink_to(s / "sub", target_is_directory=True)
+    r = _hook_in(a, tmp_path, payload_cwd=str(a / "lk9" / "w"), file_path="../x.py")
+    assert r.returncode == 2, r.stderr
+    assert "DURABLE CLAIM COLLISION" in r.stderr and "other_agent" in r.stderr, r.stderr
+
+    # A shape a repository tracks: `.codex/hooks` a link to `../.claude/hooks`.
+    tracked = tmp_path / "tracked"
+    _repository_with_row(
+        tracked, "| T-14 | other_agent | 2026-12-01 | .codex/hooks.json | main |\n")
+    (tracked / ".codex").mkdir()
+    (tracked / ".claude" / "hooks").mkdir(parents=True)
+    (tracked / ".codex" / "hooks").symlink_to("../.claude/hooks", target_is_directory=True)
+    r = _hook_in(tracked, tmp_path, payload_cwd=str(tracked / ".codex" / "hooks"),
+                 file_path="../hooks.json")
+    assert r.returncode == 2, r.stderr
+    assert "DURABLE CLAIM COLLISION" in r.stderr, r.stderr
+    # Where the link leads, the file is not the claimed one.
+    r = _hook_in(tracked, tmp_path, payload_cwd=str(tracked / ".claude" / "hooks"),
+                 file_path="../hooks.json")
+    assert r.returncode == 0, r.stderr
+
+
+def test_hook_denies_when_a_live_session_claim_cannot_be_described(tmp_path):
+    """A live session claim of another agent covers the file, and its row in
+    the session store cannot be described. The message was built from the
+    fields of the row without a guard: a lease that is not a number, or a row
+    without its goal or its phase, raised out of the hook (exit 1 and a
+    traceback, which a harness may take as no block; security round 19, P3).
+    The edit is denied, and the claim is described as far as its row
+    allows."""
+    repo = tmp_path / "plain"
+    _repository_with_row(repo, None)
+    (repo / "src").mkdir()
+    row = {"id": "abc123def456", "agent": "other_agent", "session_id": "s",
+           "scope": ["**"], "goal": "the goal", "phase": "implement", "task_id": "T-1",
+           "generation": 1, "ownership_state": "RECONCILED",
+           "authority_role": "derived_same_machine_cache", "started_ts": 1,
+           "heartbeat_ts": 1, "lease_until": 9999999999}
+    store = tmp_path / "store.json"
+
+    def edit(claimed: dict) -> subprocess.CompletedProcess:
+        store.write_text(json.dumps({"claims": [claimed]}), encoding="utf-8")
+        return _hook_in(repo, tmp_path, file_path="src/x.py",
+                        extra_env={"AWIKI_CLAIMS_STORE": str(store)})
+
+    whole = edit(row)
+    assert whole.returncode == 2 and "other_agent" in whole.stderr, whole.stderr
+    assert "the goal" in whole.stderr, whole.stderr
+    for name, broken in (("a lease that is not a number", dict(row, lease_until="9999999999")),
+                         ("no goal", {k: v for k, v in row.items() if k != "goal"}),
+                         ("no phase", {k: v for k, v in row.items() if k != "phase"})):
+        r = edit(broken)
+        assert "Traceback" not in r.stderr, (name, r.stderr)
+        assert r.returncode == 2, (name, r.stderr)
+        assert "CLAIM COLLISION" in r.stderr and "other_agent" in r.stderr, (name, r.stderr)
+
+
+def test_hook_answers_for_an_edit_in_a_checkout_a_reported_directory_holds(tmp_path):
+    """A directory that is no repository is reported as itself and as no
+    worktree: it may hold several checkouts, and an edit in one of them
+    belongs to that checkout. Taken for the workspace itself, the edit's
+    path was counted from that directory, and a live session claim of the
+    checkout, asked for by that path, was not found. The two statements of
+    the rule had no test of their own: one case of another test proved them
+    by a reported directory that did not exist, and stopped proving them
+    when that directory was created (round 19, found by the mutation
+    check). A durable claim of the checkout is read either way, through the
+    repositories inside the reported directory, so the proof is a session
+    claim."""
+    inside = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=tmp_path,
+                            capture_output=True, text=True)
+    if inside.returncode == 0:
+        pytest.skip("the temporary directory lies inside a repository")
+    holder = tmp_path / "checkouts"
+    holder.mkdir()
+    checkout = holder / "A"
+    _repository_with_row(checkout, None)
+    row = {"id": "abc123def456", "agent": "other_agent", "session_id": "s",
+           "scope": ["x.py"], "goal": "the goal", "phase": "implement", "task_id": "T-1",
+           "generation": 1, "ownership_state": "RECONCILED",
+           "authority_role": "derived_same_machine_cache", "started_ts": 1,
+           "heartbeat_ts": 1, "lease_until": 9999999999}
+    store = tmp_path / "store.json"
+    store.write_text(json.dumps({"claims": [row]}), encoding="utf-8")
+    env = {"AWIKI_CLAIMS_STORE": str(store)}
+
+    r = _hook_in(checkout, tmp_path, payload_cwd=str(holder), file_path="A/x.py",
+                 extra_env=env)
+    assert r.returncode == 2, r.stderr
+    assert "CLAIM COLLISION" in r.stderr and "other_agent" in r.stderr, r.stderr
+    assert "DURABLE" not in r.stderr, r.stderr
+    # Another file of that checkout is in no claim.
+    r = _hook_in(checkout, tmp_path, payload_cwd=str(holder), file_path="A/y.py",
+                 extra_env=env)
+    assert r.returncode == 0, r.stderr
+    assert "COLLISION" not in r.stderr, r.stderr

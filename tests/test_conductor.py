@@ -1366,7 +1366,7 @@ def _older_interpreter() -> str | None:
     oldest (`pyproject.toml`), and a harness starts its hooks with whatever
     `python3` comes first. The suites cannot run under such an interpreter
     here (it has no test framework), so the writer and the hook are started
-    under it instead. One definition for K29 and for its hook twin in
+    under it instead. One definition for K28 and for its hook twin in
     tests/test_check_agent_claim_strict.py."""
     import shutil
     found: list[tuple[tuple[int, ...], str]] = []
@@ -3019,3 +3019,38 @@ class TestSharedWorktreeScenarios:
         assert _scope_pattern("a\\x.py") == _scope_pattern("a/x.py") == "a/x.py"
         assert _scope_pattern("*\\x.py") == "*/x.py"
         assert _scope_pattern("scripts\\lib\\**") == "scripts/lib/**"
+
+    @pytest.mark.skipif(getattr(os, "geteuid", lambda: 1)() == 0,
+                        reason="root may walk any directory")
+    def test_k30_the_writer_refuses_beside_a_live_claim_whose_scope_item_cannot_be_walked(
+            self, tmp_path):
+        """A live claim whose scope names a path that cannot be walked cannot
+        be proven apart from any claim asked for. The walk raised out of the
+        writer: `PermissionError` for an item under a directory that cannot
+        be read, `OSError` for a name too long for the filesystem (security
+        round 18, P3, the writer's half; standards round 19, P3). The writer
+        refuses with the item and the cause named. The hook's half of the
+        rule is tested in tests/test_check_agent_claim_strict.py."""
+        from conductor.bridge import ClaimConflict
+        lone = self._repo_with_committed_table(
+            tmp_path / "lone",
+            self.HEAD + "| T-A | zcode | 2026-12-02 | lock/x.py; src/** | main |\n")
+        locked = lone / "lock"
+        locked.mkdir()
+        (locked / "x.py").write_text("x\n", encoding="utf-8")
+        locked.chmod(0o000)
+        try:
+            with pytest.raises(ClaimConflict, match="cannot be compared with a path") as refused:
+                self._claim(lone, topic="T-B", agent="other_agent", scope="docs/**")
+            assert "lock/x.py" in str(refused.value), refused.value
+        finally:
+            locked.chmod(0o700)
+        assert "T-B" not in (lone / "COLLAB.md").read_text(encoding="utf-8")
+
+        # The same for a name too long for any filesystem.
+        too_long = self._repo_with_committed_table(
+            tmp_path / "long",
+            self.HEAD + "| T-A | zcode | 2026-12-02 | " + "a" * 300 + "/x.py; src/** | main |\n")
+        with pytest.raises(ClaimConflict, match="cannot be compared with a path"):
+            self._claim(too_long, topic="T-B", agent="other_agent", scope="docs/**")
+        assert "T-B" not in (too_long / "COLLAB.md").read_text(encoding="utf-8")
