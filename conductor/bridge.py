@@ -372,6 +372,9 @@ def _link_on_the_way(root: Path, spelled: str) -> str | None:
     claim protected nothing, not even under its own spelling, and a claim on
     the directory the link leads to was granted beside it. Such a scope is
     not one the writer can compare; it is refused, and the link is named.
+    The hook asks for the spelling of a path as well; the rule for a scope
+    is unchanged, because the writer cannot walk past a link to compare two
+    claims.
 
     Walked as spelled, not in lower case: on a filesystem that distinguishes
     case the link exists under one spelling only.

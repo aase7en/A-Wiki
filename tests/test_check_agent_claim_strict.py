@@ -2114,6 +2114,17 @@ def test_hook_fails_closed_when_reading_the_authority_raises_the_unexpected(tmp_
     monkeypatch.setattr(mod, "_durable_claims", explode)
     assert mod.main() == 2
 
+    # The same when what raises is the finding of the files to ask of the
+    # session claims (they are found by walking to them). The first call
+    # read the payload to its end: it is given again.
+    spec = ilu.spec_from_file_location("claim_hook_unexpected_2", HOOK)
+    mod = ilu.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(
+        {"tool_name": "Edit", "tool_input": {"file_path": "README.md"}, "cwd": str(repo)})))
+    monkeypatch.setattr(mod, "_session_spellings", explode)
+    assert mod.main() == 2
+
 
 # ------------------------------------------ review round 19 (#102 A1, 41433905e)
 
@@ -2252,22 +2263,61 @@ def test_hook_answers_for_an_edit_in_a_checkout_a_reported_directory_holds(tmp_p
                  extra_env=env)
     assert r.returncode == 0, r.stderr
     assert "COLLISION" not in r.stderr, r.stderr
+    # The nudge on a shared surface is counted from the checkout too. Taken
+    # for the workspace itself, the plain directory makes the path one under
+    # a repository of its own, which is no shared surface, and no nudge is
+    # given. Since round 21 the session claims of the checkout are reached
+    # by another route as well, and this is what the two statements of the
+    # rule still change (the mutation check of that round).
+    (checkout / "scripts" / "lib").mkdir(parents=True)
+    r = _hook_in(checkout, tmp_path, payload_cwd=str(holder),
+                 file_path="A/scripts/lib/x.py", extra_env=env)
+    assert r.returncode == 0, r.stderr
+    assert "ยังไม่ได้ประกาศ claim" in r.stderr, r.stderr
 
 
 # ------------------------------------------ review round 20 (#102 A1, 1d7b628ad)
 
 
+def _session_row(*scope: str) -> dict:
+    """A live reconciled session claim of another agent on `scope`."""
+    return {"id": "abc123def456", "agent": "other_agent", "session_id": "s",
+            "scope": list(scope), "goal": "the goal", "phase": "implement",
+            "task_id": "T-1", "generation": 1, "ownership_state": "RECONCILED",
+            "authority_role": "derived_same_machine_cache", "started_ts": 1,
+            "heartbeat_ts": 1, "lease_until": 9999999999}
+
+
 def _session_claim_on(tmp_path: Path, *scope: str) -> dict:
     """The environment of one run of the hook with a live session claim of
     another agent on `scope`, and no durable claim anywhere."""
-    row = {"id": "abc123def456", "agent": "other_agent", "session_id": "s",
-           "scope": list(scope), "goal": "the goal", "phase": "implement",
-           "task_id": "T-1", "generation": 1, "ownership_state": "RECONCILED",
-           "authority_role": "derived_same_machine_cache", "started_ts": 1,
-           "heartbeat_ts": 1, "lease_until": 9999999999}
     store = tmp_path / "session-store.json"
-    store.write_text(json.dumps({"claims": [row]}), encoding="utf-8")
+    store.write_text(json.dumps({"claims": [_session_row(*scope)]}), encoding="utf-8")
     return {"AWIKI_CLAIMS_STORE": str(store)}
+
+
+def test_hook_leaves_the_session_store_as_it_found_it(tmp_path):
+    """The hook only asks the session store. It asked through a function
+    that reaps, and so writes: a hook reading while another process adds a
+    claim could drop it, and it reached more entries once damaged ones were
+    passed over (security round 21, P3). The store is left as it was, on
+    the refusal and on the nudge alike."""
+    repo = tmp_path / "plain"
+    _repository_with_row(repo, None)
+    (repo / "scripts" / "lib").mkdir(parents=True)
+    row = _session_row("src/**")
+    expired = dict(row, id="d1", lease_until=1)
+    store = tmp_path / "session-store.json"
+    store.write_text(json.dumps({"claims": [1, expired, row]}), encoding="utf-8")
+    before = store.read_bytes()
+    env = {"AWIKI_CLAIMS_STORE": str(store)}
+
+    r = _hook_in(repo, tmp_path, file_path="src/x.py", extra_env=env)
+    assert r.returncode == 2 and "CLAIM COLLISION" in r.stderr, r.stderr
+    r = _hook_in(repo, tmp_path, file_path="scripts/lib/x.py", extra_env=env)
+    assert r.returncode == 0, r.stderr
+    assert "ยังไม่ได้ประกาศ claim" in r.stderr, r.stderr
+    assert store.read_bytes() == before
 
 
 def test_hook_counts_a_reported_directory_spelled_with_dots_as_it_is_spelled(tmp_path):
@@ -2342,7 +2392,11 @@ def test_hook_asks_the_session_claims_for_every_file_the_edit_can_write(tmp_path
     """A session claim was asked for the kernel's file only. A lexical
     spelling can write another file, and a live session claim on that file
     was not seen (exit 0; security round 20, P2; older than this PR). Each
-    file the edit can write is asked for now."""
+    file the edit can write is asked for now: the kernel's, the third
+    reading (the reported directory resolved, the dots removed), and the
+    spelling above (the reported directory as spelled, the dots removed).
+    The third reading's ask had no test of its own (standards round 21,
+    P2); its shape is the third here."""
     a = tmp_path / "A"
     _repository_with_row(a, None)
     (a / "sub" / "deep").mkdir(parents=True)
@@ -2357,6 +2411,55 @@ def test_hook_asks_the_session_claims_for_every_file_the_edit_can_write(tmp_path
     # Another file is in no claim.
     r = _hook_in(a, tmp_path, file_path="lk/../y.py", extra_env=env)
     assert r.returncode == 0, r.stderr
+
+    # The third reading, in a repository nested in the reported one: the
+    # kernel writes A/other/x.py, and the reading vendor/B/link/x.py.
+    (a / "other").mkdir()
+    (a / "vendor").mkdir()
+    _repository_with_row(a / "vendor" / "B", None)
+    (a / "vendor" / "B" / "link").symlink_to(a / "other", target_is_directory=True)
+    third = _session_claim_on(tmp_path, "vendor/B/link/x.py")
+    r = _hook_in(a, tmp_path, payload_cwd=str(a / "lk"),
+                 file_path="../../vendor/B/link/sub/../x.py", extra_env=third)
+    assert r.returncode == 2, r.stderr
+    assert "CLAIM COLLISION" in r.stderr and "DURABLE" not in r.stderr, r.stderr
+
+    # The third reading in a repository nested in the reported one, with
+    # the session claim spelled relative to the nested one. Through B's own
+    # link `lkO` the kernel writes A/other/x.py; with the dots removed the
+    # path is B's own x.py. No other file the edit can write is named `x.py`
+    # relative to B: the third reading is asked for by its own entry.
+    (a / "other" / "deep").mkdir()
+    (a / "vendor" / "B" / "lkO").symlink_to(a / "other" / "deep", target_is_directory=True)
+    nested_third = _session_claim_on(tmp_path, "x.py")
+    r = _hook_in(a, tmp_path, payload_cwd=str(a / "lk"),
+                 file_path="../../vendor/B/lkO/../x.py", extra_env=nested_third)
+    assert r.returncode == 2, r.stderr
+    assert "CLAIM COLLISION" in r.stderr and "DURABLE" not in r.stderr, r.stderr
+
+    # Each file as a claim spells its scope: relative to a repository nested
+    # in the reported one too, and as the filesystem resolves a link as well
+    # as it is spelled (security round 21, P2; older than this PR).
+    _repository_with_row(a / "vendor" / "C", None)
+    nested = _session_claim_on(tmp_path, "lib/**")
+    r = _hook_in(a, tmp_path, file_path="vendor/C/lib/x.py", extra_env=nested)
+    assert r.returncode == 2, r.stderr
+    assert "CLAIM COLLISION" in r.stderr and "DURABLE" not in r.stderr, r.stderr
+
+    resolved = _session_claim_on(tmp_path, "sub/deep/x.py")
+    r = _hook_in(a, tmp_path, file_path="lk/../lk/x.py", extra_env=resolved)
+    assert r.returncode == 2, r.stderr
+    assert "CLAIM COLLISION" in r.stderr and "DURABLE" not in r.stderr, r.stderr
+
+    tracked = tmp_path / "tracked"
+    _repository_with_row(tracked, None)
+    (tracked / ".claude" / "hooks").mkdir(parents=True)
+    (tracked / ".codex").mkdir()
+    (tracked / ".codex" / "hooks").symlink_to("../.claude/hooks", target_is_directory=True)
+    spelled = _session_claim_on(tmp_path, ".codex/**")
+    r = _hook_in(tracked, tmp_path, file_path=".codex/hooks/x.py", extra_env=spelled)
+    assert r.returncode == 2, r.stderr
+    assert "CLAIM COLLISION" in r.stderr and "DURABLE" not in r.stderr, r.stderr
 
 
 def test_hook_reads_a_nested_repository_for_a_lexical_file_behind_a_reported_link(tmp_path):
@@ -2382,5 +2485,43 @@ def test_hook_reads_a_nested_repository_for_a_lexical_file_behind_a_reported_lin
     # The kernel and the third reading write B/sub/vendor/C/x.py; the
     # spelling that removes the dots writes B/vendor/C/x.py, in C.
     r = _hook_in(a, tmp_path, payload_cwd=str(b / "lkB"), file_path="../vendor/C/x.py")
+    assert r.returncode == 2, r.stderr
+    assert "DURABLE CLAIM COLLISION" in r.stderr and "other_agent" in r.stderr, r.stderr
+
+
+# ------------------------------------------ review round 21 (#102 A1, 6580ed0cc)
+
+
+def test_hook_answers_for_the_path_as_it_is_spelled_through_a_link(tmp_path):
+    """A path is answered for twice when a link is in it and no dots are: as
+    the filesystem resolves it, and as it is spelled. A claim typed along the
+    link covers the file by the second name only. The statement that asks
+    for it was removed in round 20 as redundant, and with it gone an edit to
+    `.codex/hooks/x.py` was granted beside a live claim on `.codex/**`,
+    where `.codex/hooks` is a link to `../.claude/hooks`, the shape a
+    repository tracks (exit 0; exit 2 before and after). The mutation check
+    had said that no test proved the statement. It was right, and the
+    survivor was explained away instead: this is the test (standards round
+    21, P1)."""
+    tracked = tmp_path / "tracked"
+    _repository_with_row(tracked, "| T-17 | other_agent | 2026-12-01 | .codex/** | main |\n")
+    (tracked / ".claude" / "hooks").mkdir(parents=True)
+    (tracked / ".claude" / "hooks" / "x.py").write_text("x\n", encoding="utf-8")
+    (tracked / ".codex").mkdir()
+    (tracked / ".codex" / "hooks").symlink_to("../.claude/hooks", target_is_directory=True)
+
+    r = _hook_in(tracked, tmp_path, file_path=".codex/hooks/x.py")
+    assert r.returncode == 2, r.stderr
+    assert "DURABLE CLAIM COLLISION" in r.stderr and "other_agent" in r.stderr, r.stderr
+    # Spelled as the filesystem resolves it, the file is outside that claim.
+    r = _hook_in(tracked, tmp_path, file_path=".claude/hooks/x.py")
+    assert r.returncode == 0, r.stderr
+
+    # A glob typed along a link.
+    globbed = tmp_path / "globbed"
+    _repository_with_row(globbed, "| T-17 | other_agent | 2026-12-01 | li*/** | main |\n")
+    (globbed / "real").mkdir()
+    (globbed / "link").symlink_to(globbed / "real", target_is_directory=True)
+    r = _hook_in(globbed, tmp_path, file_path="link/x.py")
     assert r.returncode == 2, r.stderr
     assert "DURABLE CLAIM COLLISION" in r.stderr and "other_agent" in r.stderr, r.stderr

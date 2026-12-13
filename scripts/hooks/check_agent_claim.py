@@ -352,19 +352,21 @@ def _same_directory(one: Path, other: Path) -> bool:
         return False
 
 
-def _scope_spelling(file_path: str, root: Path) -> str | None:
-    """The path of one file as a scope spells it: relative to the repository
-    it lies in. As spelled when that can be told from here; else as it
-    resolves, for a file that reaches its repository through a link. None
+def _scope_spellings(file_path: str, root: Path) -> list[str]:
+    """The path of one file as a scope spells it, relative to the repository
+    ``root``: as the filesystem resolves it, and as it is spelled when that
+    is another name of the same file. A claim typed along a link covers the
+    file by the second; one typed where the link leads, by the first. Empty
     for a file outside that repository."""
-    spelled = _spelled_relative_path(file_path, root)
-    if spelled is not None:
-        return spelled
-    resolved = _relative_path(file_path, root)
-    if (resolved and not os.path.isabs(resolved) and resolved != ".."
-            and not resolved.startswith("../")):
-        return resolved
-    return None
+    spellings: list[str] = []
+    for candidate in (_relative_path(file_path, root),
+                      _spelled_relative_path(file_path, root)):
+        if (not candidate or os.path.isabs(candidate) or candidate == ".."
+                or candidate.startswith("../")):
+            continue
+        if candidate not in spellings:
+            spellings.append(candidate)
+    return spellings
 
 
 def _nested_collision(file_path: str, agent: str, outer: Path
@@ -574,6 +576,101 @@ def _has_own_durable_claim(file_path: str, agent: str, workspace_root: Path,
     return False
 
 
+def _session_spellings(landing: str, workspace_root: Path, kernel_lexical: str,
+                       kernel_lexical_root: Path, lexical: str, lexical_root: Path,
+                       lexical_differs: bool) -> list[str]:
+    """Every file the edit can write, each as a session claim spells a
+    scope: relative to the repository its holder works in.
+
+    Asked for the kernel's file alone, relative to the reported repository
+    and by one name, a session claim on a file a lexical spelling writes, on
+    a file of a repository nested in the reported one, or on a link's own
+    spelling, was not seen. Each file is asked for relative to every
+    repository whose durable claims are asked for it (its own, then every
+    repository between that one and the file), and by both of its names when
+    a link makes it two (`_scope_spellings`). A directory that cannot be
+    asked on the way raises `DurableClaimsUnavailable`, as it does for the
+    durable claims.
+    """
+    spellings: list[str] = []
+    readings = ((landing, workspace_root, True),
+                (kernel_lexical, kernel_lexical_root, kernel_lexical != landing),
+                (lexical, lexical_root, lexical_differs))
+    for candidate, root, asked in readings:
+        if not asked:
+            continue
+        for governing in [root] + _nested_workspaces(candidate, root):
+            for spelling in _scope_spellings(candidate, governing):
+                if spelling not in spellings:
+                    spellings.append(spelling)
+    return spellings
+
+
+def _refuse_durable_unreadable(exc: Exception, file_path: str) -> None:
+    """Durable authority that exists and cannot be evaluated: deny typed,
+    fail closed. The reason is the reader's, passed on as it is, so the
+    repair is a matter of reading it. This fires when the checkout's table
+    or the accepted line cannot be evaluated (a wrong-width row, a conflict
+    marker, a claim row outside the recognised table, a repository state the
+    reader refuses), or when a directory on the way to a file cannot be
+    asked. A workspace with no table anywhere stays claim-free."""
+    sys.stderr.write(
+        "🛑 DURABLE_CLAIMS_UNREADABLE — the durable claims cannot be read,\n"
+        "  so claim ownership cannot be evaluated; failing closed.\n\n"
+        f"  file  : {file_path}\n"
+        f"  cause : {exc}\n"
+        "  fix   : repair what the cause names (the claims table, or the\n"
+        "         repository state that holds it).\n"
+    )
+
+
+def _refuse_authority_unexpected(exc: Exception, file_path: str) -> None:
+    """Anything else the authority read raised is unknown authority too. It
+    left the hook with exit 1 and a traceback, which is neither the code
+    that allows an edit nor the code that denies one, and a harness that
+    starts this file itself may take as no block."""
+    sys.stderr.write(
+        "🛑 DURABLE_CLAIMS_UNREADABLE — the durable claims cannot be read,\n"
+        "  so claim ownership cannot be evaluated; failing closed.\n\n"
+        f"  file  : {file_path}\n"
+        f"  cause : {type(exc).__name__}: {exc}\n"
+    )
+
+
+def _refuse_session_claim(other: object, file_path: str) -> None:
+    """The edit lands inside a live session claim of another agent: denied.
+    The claim is described as far as its row allows. Built from the fields
+    of the row without a guard, a damaged row raised out of the hook (exit 1
+    and a traceback, which a harness may take as no block)."""
+    holder = other.get("agent") if isinstance(other, dict) else None
+    holder = holder if isinstance(holder, str) and holder else "another agent"
+    sys.stderr.write(
+        f"🛑 CLAIM COLLISION — `{holder}` กำลังทำงานบนไฟล์นี้อยู่\n\n"
+        f"  ไฟล์ที่จะแก้ : {file_path}\n"
+    )
+    try:
+        mins = max(0, int((other["lease_until"] - __import__("time").time()) / 60))
+        sys.stderr.write(
+            f"  ผู้ถือ claim : {holder}  (phase: {other['phase']}, เหลือ {mins} นาที)\n"
+            f"  เขากำลังทำ  : {other['goal']}\n"
+            f"  scope       : {', '.join(other['scope'])}\n\n"
+        )
+    except Exception as exc:
+        sys.stderr.write(
+            "  note        : the claim's row in the session store cannot be\n"
+            f"  described ({type(exc).__name__}: {exc}); the edit is denied all the same\n\n"
+        )
+    sys.stderr.write(
+        f"ทางเลือก:\n"
+        f"  1. คุยก่อน  → MCP `bb_post` to=\"{holder}\" บอกว่าจะแตะอะไร\n"
+        f"  2. รอ       → MCP `claim_list` ดูว่าปล่อยหรือยัง\n"
+        f"  3. แก้ที่อื่น → เลือกไฟล์ที่ไม่อยู่ใน scope เขา\n"
+        f"  4. ถ้าแน่ใจว่าไม่ชน → HOOK_SKIP=check_agent_claim (บันทึกเหตุผลด้วย)\n\n"
+        f"เหตุผลที่ block: 2026-07-27 มี agent 2 ตัวสร้าง intent-router ตัวเดียวกัน\n"
+        f"พร้อมกันหลายชั่วโมงโดยไม่รู้ตัว — gate นี้มีไว้กันเรื่องนั้นซ้ำ\n"
+    )
+
+
 def main() -> int:
     _utf8_streams()
 
@@ -650,19 +747,6 @@ def main() -> int:
         kernel_lexical = os.path.normpath(landing)
         kernel_lexical_root = _workspace_for(
             kernel_lexical, reported, reported_is_repository)
-        # Every file the edit can write, each as a session claim spells a
-        # scope: relative to the repository it lies in. Asked for the
-        # kernel's file alone, a session claim on a file a lexical spelling
-        # writes was not seen.
-        session_spellings = [relative_path]
-        for candidate, root in ((kernel_lexical, kernel_lexical_root),
-                                (lexical, lexical_root)):
-            if (candidate is kernel_lexical and kernel_lexical == landing) or (
-                    candidate is lexical and not lexical_differs):
-                continue
-            spelled = _scope_spelling(candidate, root)
-            if spelled and spelled not in session_spellings:
-                session_spellings.append(spelled)
     except Exception as exc:
         # A path this hook cannot evaluate: denied, with the reason. It
         # raised out of the hook instead (a NUL byte in the path, say), and
@@ -676,6 +760,20 @@ def main() -> int:
         )
         return 2
 
+    # The session claims are asked first, so that an edit inside one of them
+    # is refused as that. A directory that cannot be asked on the way to a
+    # file refuses the edit here as it does below, with the same words.
+    try:
+        session_spellings = _session_spellings(
+            landing, workspace_root, kernel_lexical, kernel_lexical_root,
+            lexical, lexical_root, lexical_differs)
+    except DurableClaimsUnavailable as exc:
+        _refuse_durable_unreadable(exc, file_path)
+        return 2
+    except Exception as exc:
+        _refuse_authority_unexpected(exc, file_path)
+        return 2
+
     other = None
     if ac is not None:
         for spelling in session_spellings:
@@ -687,38 +785,7 @@ def main() -> int:
                 break
 
     if other:
-        # The edit lands inside a live session claim of another agent:
-        # denied. The claim is described as far as its row allows. Built
-        # from the fields of the row without a guard, a damaged row raised
-        # out of the hook (exit 1 and a traceback, which a harness may take
-        # as no block).
-        holder = other.get("agent") if isinstance(other, dict) else None
-        holder = holder if isinstance(holder, str) and holder else "another agent"
-        sys.stderr.write(
-            f"🛑 CLAIM COLLISION — `{holder}` กำลังทำงานบนไฟล์นี้อยู่\n\n"
-            f"  ไฟล์ที่จะแก้ : {file_path}\n"
-        )
-        try:
-            mins = max(0, int((other["lease_until"] - __import__("time").time()) / 60))
-            sys.stderr.write(
-                f"  ผู้ถือ claim : {holder}  (phase: {other['phase']}, เหลือ {mins} นาที)\n"
-                f"  เขากำลังทำ  : {other['goal']}\n"
-                f"  scope       : {', '.join(other['scope'])}\n\n"
-            )
-        except Exception as exc:
-            sys.stderr.write(
-                "  note        : the claim's row in the session store cannot be\n"
-                f"  described ({type(exc).__name__}: {exc}); the edit is denied all the same\n\n"
-            )
-        sys.stderr.write(
-            f"ทางเลือก:\n"
-            f"  1. คุยก่อน  → MCP `bb_post` to=\"{holder}\" บอกว่าจะแตะอะไร\n"
-            f"  2. รอ       → MCP `claim_list` ดูว่าปล่อยหรือยัง\n"
-            f"  3. แก้ที่อื่น → เลือกไฟล์ที่ไม่อยู่ใน scope เขา\n"
-            f"  4. ถ้าแน่ใจว่าไม่ชน → HOOK_SKIP=check_agent_claim (บันทึกเหตุผลด้วย)\n\n"
-            f"เหตุผลที่ block: 2026-07-27 มี agent 2 ตัวสร้าง intent-router ตัวเดียวกัน\n"
-            f"พร้อมกันหลายชั่วโมงโดยไม่รู้ตัว — gate นี้มีไว้กันเรื่องนั้นซ้ำ\n"
-        )
+        _refuse_session_claim(other, file_path)
         return 2
 
     try:
@@ -726,10 +793,17 @@ def main() -> int:
         # both questions below. Read per question, an edit on a shared
         # surface without a claim of its own cost two reads of each source.
         claims = _durable_claims(workspace_root)
-        # The kernel's file, as the filesystem resolves it. The same file with
-        # the dots removed is answered for below, in the repository it lies
-        # in; asked of this table here as well, it was asked for twice.
-        collision = _durable_collision(landing, me, workspace_root, claims)
+        # The kernel's file, as the filesystem resolves it and as it is
+        # spelled. With a link in the path and no dots those are two names
+        # of one file, and a claim typed along the link covers it by the
+        # second only. Removed in round 20 as redundant, that second name
+        # let an edit through beside a live claim: it is not redundant, and
+        # test_hook_answers_for_the_path_as_it_is_spelled_through_a_link is
+        # its proof. The same file with the dots removed is answered for
+        # below, in the repository it lies in.
+        collision = _durable_collision(
+            landing, me, workspace_root, claims,
+            spelled=_spelled_relative_path(landing, workspace_root))
         # A repository inside the workspace keeps its own live claims: a
         # path in a vendor checkout or a submodule is governed by every
         # repository it lies in. The outer table is asked first and each
@@ -768,33 +842,10 @@ def main() -> int:
             if collision is None:
                 collision = _nested_collision(lexical, me, lexical_root)
     except DurableClaimsUnavailable as exc:
-        # Durable authority that exists and cannot be evaluated: deny typed,
-        # fail closed. The reason is the reader's, passed on as it is, so the
-        # repair is a matter of reading it. This path fires when the
-        # checkout's table or the accepted line cannot be evaluated: a
-        # wrong-width row, a conflict marker, a claim row outside the
-        # recognised table, or a repository state the reader refuses. A
-        # workspace with no table anywhere stays claim-free.
-        sys.stderr.write(
-            "🛑 DURABLE_CLAIMS_UNREADABLE — the durable claims cannot be read,\n"
-            "  so claim ownership cannot be evaluated; failing closed.\n\n"
-            f"  file  : {file_path}\n"
-            f"  cause : {exc}\n"
-            "  fix   : repair what the cause names (the claims table, or the\n"
-            "         repository state that holds it).\n"
-        )
+        _refuse_durable_unreadable(exc, file_path)
         return 2
     except Exception as exc:
-        # Anything else the authority read raised is unknown authority too.
-        # It left the hook with exit 1 and a traceback, which is neither the
-        # code that allows an edit nor the code that denies one, and a
-        # harness that starts this file itself may take as no block.
-        sys.stderr.write(
-            "🛑 DURABLE_CLAIMS_UNREADABLE — the durable claims cannot be read,\n"
-            "  so claim ownership cannot be evaluated; failing closed.\n\n"
-            f"  file  : {file_path}\n"
-            f"  cause : {type(exc).__name__}: {exc}\n"
-        )
+        _refuse_authority_unexpected(exc, file_path)
         return 2
 
     if collision:
@@ -815,7 +866,9 @@ def main() -> int:
     # Unclaimed work on a shared surface — nudge, do not block.
     if is_shared_surface(relative_path):
         try:
-            mine = [c for c in ac.live() if c.get("agent") == me]
+            # Asked without writing the store: `live` reaps, and a write
+            # from a reader can drop a claim another process has just added.
+            mine = [c for c in ac.unexpired() if c.get("agent") == me]
         except Exception:
             mine = []
         try:
