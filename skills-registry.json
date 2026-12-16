@@ -3052,6 +3052,56 @@
       "invocation_hint": "/domain-modeling"
     },
     {
+      "name": "dynamic-model-router",
+      "aliases": [
+        "/dynamic-model-router",
+        "model-router"
+      ],
+      "domain": [
+        "ai-ops",
+        "engineering"
+      ],
+      "lifecycle_phase": "meta",
+      "category": "delegation",
+      "source": "repo",
+      "path": "skills/delegation/dynamic-model-router/SKILL.md",
+      "agents": [
+        "all"
+      ],
+      "version": "1.0.0",
+      "status": "canonical",
+      "description": "Dynamic OpenAI-compatible model router using Python 3.9+ stdlib only: live /models discovery (Apexie primary free_only -> Alibaba fallback), family-relative version scoring, Artificial Analysis benchmark overlay, and HTTP 200 probe with 30-minute cache.",
+      "invocation": "auto",
+      "invocation_hint": "/dynamic-model-router",
+      "a_phase": "any",
+      "triggers": [
+        "dynamic model router",
+        "route model",
+        "apexie free model",
+        "alibaba fallback model",
+        "model failover"
+      ],
+      "th_description": "เลือกและสลับโมเดล AI แบบไดนามิกด้วย Python 3.9+ stdlib เท่านั้น — ดึง /models สดจาก Apexie (free_only เป็นหลัก) และ fallback ไป Alibaba Token Plan, ให้คะแนนเวอร์ชันเทียบภายในตระกูล, ซ้อนผล benchmark จาก Artificial Analysis, และ probe HTTP 200 พร้อม cache 30 นาที",
+      "when_to_use": "เมื่อต้องการเลือกโมเดลฟรีหรือโมเดล fallback ที่ใช้งานได้จริงแบบอัตโนมัติโดยไม่ hardcode ชื่อโมเดล",
+      "examples": [
+        {
+          "scenario": "เลือกโมเดลฟรีที่ตอบ HTTP 200 จริงสำหรับงาน coding โดยให้ fallback ไป Alibaba อัตโนมัติถ้า Apexie ล่ม",
+          "how": "python3 skills/delegation/dynamic-model-router/scripts/router.py route --task coding --json"
+        },
+        {
+          "scenario": "จัดอันดับโมเดลทั้งหมดพร้อมซ้อนคะแนน benchmark จาก Artificial Analysis",
+          "how": "python3 skills/delegation/dynamic-model-router/scripts/router.py list --aa-file aa-benchmarks.json --json"
+        }
+      ],
+      "process_steps": [
+        "ดึงรายการ /models สดจาก Apexie (free_only) หรืออ่านจาก cache 30 นาที",
+        "คัดกรองเฉพาะโมเดล chat/text และแยก family/version/tier",
+        "คำนวณคะแนนแบบ family-relative version scoring + ซ้อน Artificial Analysis overlay",
+        "ยิง HTTP 200 probe ที่ /chat/completions และบันทึกผลลง cache 30 นาที",
+        "หาก Apexie ล้มเหลวทุกตัว ให้ fallback ไป Alibaba Token Plan อัตโนมัติ"
+      ]
+    },
+    {
       "name": "e2e-testing",
       "aliases": [],
       "domain": [

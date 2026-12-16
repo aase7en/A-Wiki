@@ -77,6 +77,7 @@
 | `documentation-and-adrs` | code, engineering | ship | engineering-lifecycle | `skills/engineering-lifecycle/ship/documentation-and-adrs/SKILL.md` |
 | `docx` | document | none | uncategorized | `skills/anthropic-skills/docx/SKILL.md` |
 | `domain-modeling` | engineering, design | define | mattpocock | `skills/mattpocock/domain-modeling/SKILL.md` |
+| `dynamic-model-router` | ai-ops, engineering | meta | delegation | `skills/delegation/dynamic-model-router/SKILL.md` |
 | `e2e-testing` | code | none | ecosystem | `skills/ecosystem/e2e-testing/SKILL.md` |
 | `error-handling` | engineering, code | none | ecosystem | `skills/ecosystem/error-handling/SKILL.md` |
 | `eval-harness` | ai-ops | none | ecosystem | `skills/ecosystem/eval-harness/SKILL.md` |
@@ -211,14 +212,14 @@
 
 | Domain | Skill count |
 |--------|------------|
-| ai-ops | 25 |
+| ai-ops | 26 |
 | business | 7 |
 | code | 77 |
 | data | 11 |
 | debug | 7 |
 | design | 14 |
 | document | 9 |
-| engineering | 56 |
+| engineering | 57 |
 | env | 1 |
 | media | 16 |
 | medical | 4 |

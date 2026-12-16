@@ -9,7 +9,7 @@
 > This index is a REFERENCE for choosing manually — read only the domain
 > section you need, not the whole table at session start.
 
-**Total canonical skills**: 203 · **Aliases/deprecated**: 47
+**Total canonical skills**: 204 · **Aliases/deprecated**: 47
 
 ## 📊 Domain Summary
 
@@ -19,13 +19,13 @@
 | `debug` | ดีบัก / หาสาเหตุปัญหา | 7 |
 | `design` | ดีไซน์ระบบ / สถาปัตยกรรม | 14 |
 | `ux-ui` | UX/UI / Frontend / a11y | 8 |
-| `engineering` | วิศวกร / Architect / Agent harness | 56 |
+| `engineering` | วิศวกร / Architect / Agent harness | 57 |
 | `trader` | เทรด / DeFi / ตลาด | 8 |
 | `medical` | การแพทย์ / ร้านยา / HIPAA | 4 |
 | `business` | ธุรกิจ / การเงิน / CRM | 7 |
 | `data` | Data Visualization / DB / Query | 11 |
 | `security` | ความปลอดภัย / Hardening | 5 |
-| `ai-ops` | AI ops / LLM / Cost | 25 |
+| `ai-ops` | AI ops / LLM / Cost | 26 |
 | `productivity` | Productivity / Management | 14 |
 | `wiki` | Wiki / Knowledge ops | 9 |
 | `env` | Environment / น้ำเสีย | 1 |
@@ -196,6 +196,7 @@
 | `deprecation-and-migration` | ship | engineering-lifecycle | เลิกใช้/ย้ายระบบเก่าอย่างปลอดภัย — มี migration path, sunset timeline, fallback |
 | `documentation-and-adrs` | ship | engineering-lifecycle | เขียน doc และ ADR (Architecture Decision Record) — บันทึกทำไมถึงตัดสินใจแบบนี้ |
 | `domain-modeling` | define | mattpocock | ออกแบบและปรับปรุง domain model ของโปรเจกต์ — กำหนดคำศัพท์เฉพาะ, สร้าง ubiquitous language, และบัน... |
+| `dynamic-model-router` | meta | delegation | เลือกและสลับโมเดล AI แบบไดนามิกด้วย Python 3.9+ stdlib เท่านั้น — ดึง /models สดจาก Apexie (free_... |
 | `error-handling` | none | ecosystem | Patterns for robust error handling across TypeScript, Python, and Go. Covers typed errors, error ... |
 | `git-guardrails-claude-code` | none | mattpocock | ตั้งค่า hook ใน Claude Code เพื่อบล็อกคำสั่ง git ที่อันตราย เช่น push, reset --hard, clean, branc... |
 | `git-workflow-and-versioning` | ship | engineering-lifecycle | มาตรฐาน git: commit message format, branching, versioning, tagging |
@@ -305,6 +306,7 @@
 | `caveman` | build | style | Compress agent OUTPUT for normal low-risk explanations (answer-first, no filler). Style-only; nev... |
 | `continuous-agent-loop` | none | ecosystem | รูปแบบและสถาปัตยกรรม canonical สำหรับ autonomous agent loop — รองรับหลาย agent (Claude Code / Gem... |
 | `delegate-subagent` | none | wiki | มอบหมายงานย่อยให้ subagent/worker model — เพื่อประหยัด context ของ primary agent |
+| `dynamic-model-router` | meta | delegation | เลือกและสลับโมเดล AI แบบไดนามิกด้วย Python 3.9+ stdlib เท่านั้น — ดึง /models สดจาก Apexie (free_... |
 | `eval-harness` | none | ecosystem | กรอบงานประเมินผลแบบเป็นทางการสำหรับ Claude Code sessions ที่ใช้หลักการ eval-driven development (E... |
 | `handoff` | meta | mattpocock | สร้าง handoff doc สั้นสำหรับส่งต่องานระหว่าง agent — สถานะปัจจุบัน, ทำอะไรต่อ, ไฟล์สำคัญ |
 | `hermes-fan-out` | meta | swarm | รัน persona หลายตัวตามลำดับสำหรับ Hermes (ไม่มี concurrency ดั้งเดิม) — code-reviewer, test-engin... |
@@ -435,7 +437,7 @@ Skills that participate in the engineering lifecycle (DEFINE→PLAN→BUILD→VE
 - **VERIFY**: `a-debug`, `browser-testing-with-devtools`, `test-engineer`, `triage`
 - **REVIEW**: `a-council`, `a-security`, `code-reviewer`, `code-simplification`, `improve-codebase-architecture`, `performance-optimization`, `review`, `security-and-hardening`, `security-auditor`, `two-axis-code-review`, `web-performance-auditor`
 - **SHIP**: `ci-cd-and-automation`, `deprecation-and-migration`, `documentation-and-adrs`, `git-workflow-and-versioning`, `observability-and-instrumentation`, `ship`, `shipping-and-launch`, `symlink-connector`
-- **META**: `a-agent`, `a-backend`, `a-claim`, `a-content`, `a-design`, `a-escalate`, `a-fasttask`, `a-flow`, `a-game`, `a-invest`, `a-loop`, `a-research`, `a-router`, `a-think`, `a-web`, `finance-pipeline`, `handoff`, `hermes-fan-out`, `medical-pipeline`, `platform-ingest`, `research-pipeline`, `writing-great-skills`
+- **META**: `a-agent`, `a-backend`, `a-claim`, `a-content`, `a-design`, `a-escalate`, `a-fasttask`, `a-flow`, `a-game`, `a-invest`, `a-loop`, `a-research`, `a-router`, `a-think`, `a-web`, `dynamic-model-router`, `finance-pipeline`, `handoff`, `hermes-fan-out`, `medical-pipeline`, `platform-ingest`, `research-pipeline`, `writing-great-skills`
 
 ## 🔁 Alias → Canonical Resolution
 
