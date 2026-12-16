@@ -369,6 +369,11 @@
       "domain": "engineering,design"
     },
     {
+      "name": "dynamic-model-router",
+      "target": "skills/delegation/dynamic-model-router/SKILL.md",
+      "domain": "ai-ops,engineering"
+    },
+    {
       "name": "e2e-testing",
       "target": "skills/ecosystem/e2e-testing/SKILL.md",
       "domain": "code"

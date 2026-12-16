@@ -122,9 +122,10 @@ triggered canonical skills นอก A-Suite — auto-pick ได้เหมื
 | Skill | เรียกด้วย | Triggers |
 |-------|-----------|----------|
 | [`caveman`](#caveman) | /Caveman | `caveman` · `be brief` · `less tokens` · `shorter answers` · `สั้นๆ` · `ตอบกระชับ` · `พูดมากไป` |
+| [`dynamic-model-router`](#dynamic-model-router) | /dynamic-model-router | `dynamic model router` · `route model` · `apexie free model` · `alibaba fallback model` · `model failover` |
 | [`ponytail`](#ponytail) | /Ponytail | `ponytail` · `lazy mode` · `simplest solution` · `minimal solution` · `yagni` · `shortest path` · `over-engineering` · `ง่ายที่สุด` |
 | [`token-optimization`](#token-optimization) | /token-optimization | `compact logs` · `compress diff` · `shrink search output` · `lossless reference` · `reduce context` |
 
 ---
 
-_23 A-Suite entry points (+2 subskills) · 3 AUTO_ON_DEMAND picks · spine = ask → design → plan → implement → review → debug → test_
+_23 A-Suite entry points (+2 subskills) · 4 AUTO_ON_DEMAND picks · spine = ask → design → plan → implement → review → debug → test_
