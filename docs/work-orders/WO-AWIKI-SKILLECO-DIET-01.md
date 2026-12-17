@@ -84,10 +84,10 @@ git diff --check
 
 ## Phase A evidence — 2026-12-17
 
-- Local checkout: `D:\GitHub\A-Wiki`, clean `main@7fd0297d`, exactly equal to
+- Primary local checkout was clean on `main@7fd0297d`, exactly equal to a
   freshly fetched `origin/main`.
-- Isolated owner worktree:
-  `C:\Users\<USER>\.codex\worktrees\A-Wiki\skill-diet-01`.
+- Work was isolated in an owner-only Codex worktree; machine-specific paths are
+  intentionally omitted from this public record.
 - GitHub authority read live: Issue #76 open; PR #110 open/clean; PR #111
   open/blocked with unrelated Core failure; Issue #102 claim-publication active.
 - Registry: 250 entries, 203 canonical (191 auto, 12 manual), 47 deprecated.
