@@ -228,3 +228,57 @@ git diff --check
   deprecated / 23 triggered); `check-privacy.py` PASS; `git diff --check` PASS.
 - Next safe action: push this checkpoint, update PR #112 with exact-SHA
   evidence, and obtain independent exact-SHA review plus hosted CI.
+
+### 2026-12-17 — final policy hardening checkpoint
+
+- Source candidate: `841f648560683277da3e2278eef1bb792a552a29`
+  (`fix(skilleco): harden profile fail-closed and specialist catalog`); this
+  checkpoint commit adds only this Work Order evidence.
+- Adversarial fresh-subprocess review found and fixed four contract gaps with
+  RED→GREEN coverage:
+  - public `resolve_profile()` raised on invalid environment values instead of
+    failing closed to `native-minimal` (invalid explicit values still raise
+    `ProfileConfigurationError`); precedence docstring now matches explicit >
+    project > task > model > agent > global env > default;
+  - non-positive `limit` did not always produce `LIMIT_ZERO` for
+    `native-minimal` or empty text; it is now checked first for every profile;
+  - invalid-environment warnings included unbounded raw input; raw values are
+    now truncated to 61 characters plus `...`;
+  - `manual-specialist` catalog mode returned zero cards with default
+    `core_names`; it now falls back to canonical manual-invocation cards and the
+    architecture doc records the contract.
+- Exact candidate verification:
+  - `python -m pytest tests/test_skill_routing_profiles.py -q`: 24 passed.
+  - `python -m pytest tests/test_skill_routing_profiles.py tests/test_skill_cards.py -q`:
+    69 passed.
+  - 8-file related matrix (profiles, benchmark, cards, Claude route hook,
+    MCP `skill_route`, neural-spine MCP, user-journey E2E, Kilo surface):
+    204 passed, 1 skipped.
+  - Broader related matrix (route fallback, tiers, registry, A/B routing,
+    registry health, Kilo discovery, hooks): 161 passed, 1 skipped; 3
+    pre-existing Windows cp874 thread-exception warnings in `test_hooks.py`.
+  - `python -m py_compile` on all 7 modified scripts: PASS.
+  - `python scripts/skill-diet-benchmark.py --json`: exit 0; 14 matched cases;
+    provider/model `NOT_INVOKED`; provider tokens/billing `UNAVAILABLE`;
+    model quality `NOT_MEASURED`; local latency `MEASURED`; `native-minimal`
+    0 candidates / 28 aggregate bytes / 0 auto-load / 14 disabled;
+    `balanced-on-demand` 8 candidates / 1,625 bytes / 6 auto-load / 7
+    no-match; `guided-when-proven` 12 candidates / 2,357 bytes / 6 auto-load /
+    3 no-match.
+  - `python scripts/skill-cards.py --profile manual-specialist --json` returns
+    8 bounded manual cards (default cap 8, maximum catalog cap 10).
+  - `python scripts/regen-skill-surfaces.py --validate`: PASS.
+  - `python scripts/regen-skill-surfaces.py --check`: PASS (14 surfaces match).
+  - `python scripts/verify-skill-surfaces.py --json`: PASS (250 total / 203
+    canonical / 47 deprecated / 23 triggered).
+  - `python scripts/check-privacy.py`: PASS; `git diff --check`: PASS.
+- Independent external exact-SHA review is UNAVAILABLE: the configured
+  `OPENROUTER_API_KEY` returned HTTP 401 for free models, and the only other
+  valid credential is paid-tier and was deliberately not used. No paid model
+  call or paid fallback was made. Compensating verification was adversarial
+  self-review plus fresh-subprocess edge checks covering precedence, invalid
+  explicit/environment handling, `LIMIT_ZERO`, no generic route call under
+  `native-minimal`, balanced/guided fallback boundaries, manual isolation, MCP
+  bare/explain contracts, empty text, and cards modes (`EDGE_CASES_OK`).
+- Next safe action: push this checkpoint and run hosted exact-head CI; merge only
+  after required checks pass, then perform post-merge runtime verification.
