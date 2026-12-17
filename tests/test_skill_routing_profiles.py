@@ -1,0 +1,172 @@
+"""RED-first contract for Issue #76 model-native skill routing profiles."""
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+
+
+def _registry():
+    return SimpleNamespace(skills=[
+        {
+            "name": "a-debug", "status": "canonical", "invocation": "auto",
+            "description": "Debug failures from evidence", "domain": ["debug"],
+            "triggers": ["debug"], "path": "skills/awiki/a-debug/SKILL.md",
+            "invocation_hint": "/A-Debug", "a_phase": "debug",
+        },
+        {
+            "name": "a-flow", "status": "canonical", "invocation": "auto",
+            "description": "Master workflow", "domain": ["engineering"],
+            "triggers": ["workflow"], "path": "skills/awiki/a-flow/SKILL.md",
+            "invocation_hint": "/A-Flow", "a_phase": "any",
+        },
+        {
+            "name": "thai-invoice", "status": "canonical", "invocation": "manual",
+            "description": "Thai invoice generator", "domain": ["thai", "business"],
+            "triggers": [], "path": "skills/claude-thai/thai-invoice/SKILL.md",
+            "invocation_hint": "/thai-invoice", "a_phase": "implement",
+        },
+    ])
+
+
+def test_profile_names_are_explicit():
+    from skills_registry import routing_profiles as rp
+
+    assert set(rp.PROFILES) == {
+        "native-minimal", "balanced-on-demand",
+        "guided-when-proven", "manual-specialist",
+    }
+    assert rp.DEFAULT_PROFILE == "balanced-on-demand"
+
+
+def test_native_minimal_returns_zero_optional_skills_even_for_a_flow_fallback():
+    from skills_registry import routing_profiles as rp
+
+    out = rp.select_skills(_registry(), "organize the entire image archive", profile="native-minimal")
+    assert out["candidates"] == []
+    assert out["decision"] == "OPTIONAL_SKILLS_DISABLED"
+    assert out["profile"] == "native-minimal"
+
+
+def test_balanced_on_demand_keeps_explicit_match_but_removes_generic_spine():
+    from skills_registry import routing_profiles as rp
+
+    explicit = rp.select_skills(_registry(), "debug this bug", profile="balanced-on-demand")
+    assert explicit["candidates"][0]["name"] == "a-debug"
+    assert explicit["candidates"][0]["reason"] == "EXPLICIT_TRIGGER"
+
+    fallback = rp.select_skills(
+        _registry(), "organize the entire image archive", profile="balanced-on-demand")
+    assert fallback["candidates"] == []
+    assert fallback["decision"] == "NO_MATCH"
+
+
+def test_guided_profile_preserves_legacy_spine_fallback():
+    from skills_registry import routing_profiles as rp
+
+    out = rp.select_skills(
+        _registry(), "organize the entire image archive", profile="guided-when-proven")
+    assert out["candidates"][0]["name"] == "a-flow"
+    assert out["candidates"][0]["reason"] == "SPINE_FALLBACK"
+    assert out["candidates"][0]["auto_load_candidate"] is False
+
+
+def test_manual_specialist_only_surfaces_manual_skills():
+    from skills_registry import routing_profiles as rp
+
+    out = rp.select_skills(
+        _registry(), "create Thai invoice", profile="manual-specialist")
+    assert [c["name"] for c in out["candidates"]] == ["thai-invoice"]
+    assert out["candidates"][0]["reason"] == "DESCRIPTION_FALLBACK"
+    assert out["candidates"][0]["auto_load_candidate"] is False
+
+
+def test_precedence_is_explicit_env_project_task_model_agent_default():
+    from skills_registry import routing_profiles as rp
+
+    env = {
+        "AWIKI_SKILL_PROFILE": "guided-when-proven",
+        "AWIKI_SKILL_PROFILE_PROJECT_AWIKI": "manual-specialist",
+        "AWIKI_SKILL_PROFILE_TASK_PLANNING": "native-minimal",
+        "AWIKI_SKILL_PROFILE_MODEL_STRONG": "guided-when-proven",
+        "AWIKI_SKILL_PROFILE_AGENT_CODEX": "balanced-on-demand",
+    }
+    assert rp.resolve_profile(
+        explicit="native-minimal", agent="codex", model="strong",
+        task="planning", project="a-wiki", env=env) == "native-minimal"
+    assert rp.resolve_profile(
+        agent="codex", model="strong", task="planning", project="a-wiki", env=env
+    ) == "manual-specialist"
+    env.pop("AWIKI_SKILL_PROFILE_PROJECT_AWIKI")
+    assert rp.resolve_profile(
+        agent="codex", model="strong", task="planning", project="a-wiki", env=env
+    ) == "native-minimal"
+    env.pop("AWIKI_SKILL_PROFILE_TASK_PLANNING")
+    assert rp.resolve_profile(
+        agent="codex", model="strong", task="planning", project="a-wiki", env=env
+    ) == "guided-when-proven"
+    env.pop("AWIKI_SKILL_PROFILE_MODEL_STRONG")
+    assert rp.resolve_profile(
+        agent="codex", model="strong", task="planning", project="a-wiki", env=env
+    ) == "balanced-on-demand"
+    env.pop("AWIKI_SKILL_PROFILE_AGENT_CODEX")
+    assert rp.resolve_profile(
+        agent="codex", model="strong", task="planning", project="a-wiki", env=env
+    ) == "guided-when-proven"
+
+
+def test_invalid_environment_profile_fails_closed_to_native():
+    from skills_registry import routing_profiles as rp
+
+    out = rp.select_skills(
+        _registry(), "debug this bug", profile=None,
+        env={"AWIKI_SKILL_PROFILE": "made-up"})
+    assert out["profile"] == "native-minimal"
+    assert out["decision"] == "INVALID_PROFILE_NATIVE_MINIMAL"
+    assert out["candidates"] == []
+    assert "unknown routing profile" in out["warning"]
+
+
+def test_invalid_explicit_profile_is_a_programmer_error():
+    from skills_registry import routing_profiles as rp
+
+    with pytest.raises(ValueError, match="unknown routing profile"):
+        rp.resolve_profile(explicit="made-up", env={})
+
+
+def test_invalid_explicit_selection_raises():
+    from skills_registry import routing_profiles as rp
+
+    with pytest.raises(ValueError, match="unknown routing profile"):
+        rp.select_skills(_registry(), "debug this", profile="made-up")
+
+
+def test_selection_is_bounded_and_never_loads_skill_bodies():
+    from skills_registry import routing_profiles as rp
+
+    out = rp.select_skills(_registry(), "debug bug", limit=99, profile="balanced-on-demand")
+    assert len(out["candidates"]) <= 3
+    for candidate in out["candidates"]:
+        assert candidate["body_pointer"].endswith("SKILL.md")
+        assert "body" not in candidate
+
+
+def test_selection_explains_skipped_manual_and_spine_candidates():
+    from skills_registry import routing_profiles as rp
+
+    manual = rp.select_skills(
+        _registry(), "create Thai invoice", profile="balanced-on-demand")
+    assert "MANUAL_PROFILE_REQUIRED" in {
+        item["reason"] for item in manual["skipped"]}
+
+    spine = rp.select_skills(
+        _registry(), "organize the entire image archive", profile="balanced-on-demand")
+    assert "SPINE_FALLBACK_DISABLED" in {
+        item["reason"] for item in spine["skipped"]}
+
+
+def test_hard_hooks_are_not_controlled_by_optional_profiles():
+    from skills_registry import routing_profiles as rp
+
+    assert rp.HARD_GUARD_BOUNDARY.startswith("HOOKS_OUTSIDE_PROFILE")
+    assert "disable" in rp.HARD_GUARD_BOUNDARY

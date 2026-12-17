@@ -123,6 +123,18 @@ class TestSkillRoute:
         hits = ns.tool_skill_route({"text": "error crash design architecture", "limit": 1})
         assert len(hits) <= 1
 
+    def test_native_minimal_returns_no_optional_candidates(self):
+        assert ns.tool_skill_route({
+            "text": "ช่วยแก้บั๊กหน่อย", "profile": "native-minimal"}) == []
+
+    def test_guided_profile_retains_description_and_spine_fallbacks(self):
+        hits = ns.tool_skill_route({
+            "text": "organize the entire image archive",
+            "profile": "guided-when-proven",
+        })
+        assert hits and hits[0]["skill"] == "a-flow"
+        assert hits[0]["reason"] == "SPINE_FALLBACK"
+        assert hits[0]["auto_load_candidate"] is False
     def test_missing_text_returns_empty_rather_than_raising(self):
         assert ns.tool_skill_route({}) == []
 

@@ -326,22 +326,37 @@ def _focus_path() -> Path:
 
 
 def tool_skill_route(args: dict) -> list[dict]:
-    """Rank A-Suite skills against a free-text request."""
+    """Rank optional skills through the canonical router plus Issue #76 policy."""
     text = args.get("text") or args.get("prompt") or ""
     if not text.strip():
         return []
     routing = _routing()
     reg = _registry()
+    from skills_registry import routing_profiles
     limit = int(args.get("limit", routing.DEFAULT_LIMIT))
+    selection = routing_profiles.select_skills(
+        reg,
+        text,
+        profile=args.get("profile") or None,
+        limit=limit,
+        agent=args.get("agent") or None,
+        model=args.get("model") or None,
+        task=args.get("task") or None,
+        project=args.get("project") or None,
+    )
     out: list[dict] = []
-    for name, score in routing.route(reg, text, limit=limit):
+    for candidate in selection["candidates"]:
+        name = candidate["name"]
         skill = reg.get(name) or {}
         out.append({
             "skill": name,
-            "score": score,
+            "score": candidate["score"],
             "phase": skill.get("a_phase"),
-            "invocation_hint": skill.get("invocation_hint") or f"/{name}",
+            "invocation_hint": candidate["invocation_hint"],
             "description": skill.get("th_description") or skill.get("description", ""),
+            "profile": selection["profile"],
+            "reason": candidate["reason"],
+            "auto_load_candidate": candidate["auto_load_candidate"],
         })
     return out
 
@@ -731,6 +746,11 @@ TOOLS: dict[str, dict[str, Any]] = {
             "properties": {
                 "text": {"type": "string", "description": "the user's request, verbatim"},
                 "limit": {"type": "integer", "default": 3},
+                "profile": {"type": "string", "enum": ["native-minimal", "balanced-on-demand", "guided-when-proven", "manual-specialist"]},
+                "agent": {"type": "string"},
+                "model": {"type": "string"},
+                "task": {"type": "string"},
+                "project": {"type": "string"},
             },
             "required": ["text"],
         },

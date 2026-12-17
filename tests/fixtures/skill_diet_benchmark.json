@@ -1,0 +1,19 @@
+{
+  "schema": "awiki-skill-diet-benchmark/v1",
+  "cases": [
+    {"id": "th-trivial", "category": "trivial-qa", "lang": "th", "text": "สวัสดีครับ"},
+    {"id": "en-trivial", "category": "trivial-qa", "lang": "en", "text": "what is the weather today"},
+    {"id": "th-plan", "category": "planning", "lang": "th", "text": "ช่วยวางแผนระบบจัดเก็บเอกสาร"},
+    {"id": "en-plan", "category": "planning", "lang": "en", "text": "help me plan a migration"},
+    {"id": "th-debug", "category": "bug-root-cause", "lang": "th", "text": "ช่วยแก้บั๊ก dashboard หน่อย"},
+    {"id": "en-debug", "category": "bug-root-cause", "lang": "en", "text": "find the root cause of this crash"},
+    {"id": "th-architecture", "category": "architecture", "lang": "th", "text": "ออกแบบสถาปัตยกรรมระบบใหม่"},
+    {"id": "en-architecture", "category": "architecture", "lang": "en", "text": "design the architecture for a service"},
+    {"id": "repo-recovery", "category": "repo-recovery", "lang": "en", "text": "recover repository state before editing"},
+    {"id": "privacy-sensitive", "category": "privacy-sensitive", "lang": "en", "text": "summarize pharmacy patient safety evidence without exposing secrets"},
+    {"id": "specialist", "category": "specialist", "lang": "en", "text": "create Thai invoice"},
+    {"id": "negative-thanks", "category": "negative-no-skill", "lang": "en", "text": "thanks"},
+    {"id": "mixed-evidence", "category": "verification", "lang": "en", "text": "review CI logs and test evidence"},
+    {"id": "generic-objective", "category": "plain-qa", "lang": "en", "text": "organize the entire image archive"}
+  ]
+}

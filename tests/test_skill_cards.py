@@ -40,6 +40,27 @@ def test_missed_query_is_not_auto_execute(registry):
     assert out["decision"] == "NO_AUTO_SELECT"
 
 
+def test_native_minimal_profile_returns_no_query_cards(registry):
+    out = build_cards(registry, query="fix crash", profile="native-minimal")
+    assert out["cards"] == []
+    assert out["decision"] == "OPTIONAL_SKILLS_DISABLED"
+    assert out["profile"] == "native-minimal"
+
+
+def test_guided_profile_keeps_generic_spine_as_suggestion_only():
+    from skills_registry import Registry
+    registry = Registry({"skills": [
+        {"name": "a-flow", "status": "canonical", "description": "Master workflow",
+         "path": "skills/awiki/a-flow/SKILL.md", "invocation": "auto",
+         "triggers": ["workflow"], "invocation_hint": "/A-Flow"},
+    ]})
+    out = build_cards(
+        registry, query="organize the entire image archive",
+        profile="guided-when-proven")
+    assert out["cards"][0]["name"] == "a-flow"
+    assert out["cards"][0]["match"] == "SPINE_FALLBACK"
+    assert out["cards"][0]["auto_load_candidate"] is False
+
 def test_core_cards_capped_and_not_auto_selected(registry):
     out = build_cards(registry, query=None, core_names=("debugger", "legacy", "interview"), limit=2)
     assert [x["name"] for x in out["cards"]] == ["debugger", "interview"]

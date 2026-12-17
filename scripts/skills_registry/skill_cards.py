@@ -1,14 +1,15 @@
 """Compact read-only cards over the canonical skill registry and route().
 
-This module deliberately does not duplicate matching, register hooks, execute skills,
-or load SKILL.md bodies. It is an optional small discovery view (WO-AWIKI-76-01).
+This module deliberately does not duplicate matching, register hooks, execute
+skills, or load SKILL.md bodies. It applies the Issue #76 routing-profile policy
+over the canonical matcher (WO-AWIKI-SKILLECO-DIET-01).
 """
 from __future__ import annotations
 
 import re
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
-from . import routing
+from . import routing_profiles
 
 
 DEFAULT_CORE = (
@@ -46,8 +47,19 @@ def _card(skill: dict[str, Any], *, match: str, score: int,
     }
 
 
-def build_cards(registry: Any, query: str | None = None, *, limit: int = 3,
-                core_names: Sequence[str] = DEFAULT_CORE) -> dict[str, Any]:
+def build_cards(
+    registry: Any,
+    query: str | None = None,
+    *,
+    limit: int = 3,
+    core_names: Sequence[str] = DEFAULT_CORE,
+    profile: str | None = None,
+    agent: str | None = None,
+    model: str | None = None,
+    task: str | None = None,
+    project: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
     """Provide <=3 ranked query cards, or <=10 non-executing core cards.
 
     Caller must still apply actual harness capability, risk and owner approval.
@@ -58,7 +70,7 @@ def build_cards(registry: Any, query: str | None = None, *, limit: int = 3,
     skills = {s["name"]: s for s in (getattr(registry, "skills", []) or [])
               if isinstance(s, dict) and s.get("status") == "canonical"
               and isinstance(s.get("name"), str)}
-    cards = []
+    cards: list[dict[str, Any]] = []
     if not is_query:
         for name in core_names:
             if name in skills:
@@ -66,26 +78,38 @@ def build_cards(registry: Any, query: str | None = None, *, limit: int = 3,
                                    auto_load_candidate=False))
             if len(cards) >= capped:
                 break
-        decision = "DISCOVER_ONLY"
-    else:
-        hits = routing.route(registry, str(query), limit=capped)
-        for name, route_score in hits:
-            skill = skills.get(name)
-            if skill is None:
-                continue
-            trigger_score = routing.match_score(skill.get("triggers") or [], str(query))
-            explicit = trigger_score >= routing.DEFAULT_THRESHOLD
-            can_load = explicit and skill.get("invocation") == "auto"
-            cards.append(_card(skill,
-                               match="EXPLICIT_TRIGGER" if explicit else
-                                     ("SPINE_FALLBACK" if route_score == 0 else
-                                      "DESCRIPTION_FALLBACK"),
-                               score=route_score, auto_load_candidate=can_load))
-        decision = ("AUTO_LOAD_CANDIDATE" if cards and cards[0]["auto_load_candidate"]
-                    else "SUGGEST_ONLY" if cards else "NO_AUTO_SELECT")
+        return {
+            "source": "skills-registry.json via canonical routing.route",
+            "profile": profile or routing_profiles.DEFAULT_PROFILE,
+            "decision": "DISCOVER_ONLY",
+            "full_skill_bodies_loaded": 0,
+            "cards": cards,
+            "skipped": [],
+            "hard_guard_boundary": routing_profiles.HARD_GUARD_BOUNDARY,
+        }
+
+    selection = routing_profiles.select_skills(
+        registry, str(query), profile=profile, limit=capped,
+        agent=agent, model=model, task=task, project=project, env=env)
+    for candidate in selection["candidates"]:
+        skill = skills.get(candidate["name"])
+        if skill is None:
+            continue
+        cards.append(_card(
+            skill,
+            match=candidate["reason"],
+            score=candidate["score"],
+            auto_load_candidate=candidate["auto_load_candidate"],
+        ))
     return {
         "source": "skills-registry.json via canonical routing.route",
-        "decision": decision,
+        "profile": selection["profile"],
+        "decision": ("NO_AUTO_SELECT" if selection["decision"] == "NO_MATCH"
+                      else selection["decision"]),
+        "policy_decision": selection["decision"],
         "full_skill_bodies_loaded": 0,
         "cards": cards,
+        "skipped": selection["skipped"],
+        "hard_guard_boundary": selection["hard_guard_boundary"],
+        **({"warning": selection["warning"]} if "warning" in selection else {}),
     }
