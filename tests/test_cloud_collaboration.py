@@ -177,7 +177,13 @@ class Offline(unittest.TestCase):
         state = patch.object(c, "STATE", Path(tmp.name))
         state.start()
         self.addCleanup(state.stop)
-        env = dict(self.env, SWARM_ENABLED="true", APEXIE_APPROVED_HOST="test.invalid")
+        env = dict(
+            self.env,
+            SWARM_ENABLED="true",
+            APEXIE_APPROVED_HOST="test.invalid",
+            APEXIE_INCLUDED_MODELS=self.env["APEXIE_MODELS"],
+            APEXIE_REQUEST_CAP="50",
+        )
         with (
             patch.object(c, "discover"),
             patch.object(c, "reserve"),
@@ -273,7 +279,7 @@ class Offline(unittest.TestCase):
                     "https://test.invalid",
                     "fake",
                     ["deepseek-a"],
-                    {"MAX_RPM": 2, "TIMEOUT_SECONDS": 1},
+                    {"MAX_RPM": 2, "TIMEOUT_SECONDS": 1, "REQUEST_CAP": 2},
                 )
             self.assertEqual(send.call_count, 1)
 
@@ -324,7 +330,13 @@ class Offline(unittest.TestCase):
         import tempfile
         from pathlib import Path
 
-        env = dict(self.env, SWARM_ENABLED="true", APEXIE_APPROVED_HOST="test.invalid")
+        env = dict(
+            self.env,
+            SWARM_ENABLED="true",
+            APEXIE_APPROVED_HOST="test.invalid",
+            APEXIE_INCLUDED_MODELS=self.env["APEXIE_MODELS"],
+            APEXIE_REQUEST_CAP="50",
+        )
         models = env["APEXIE_MODELS"].split(",")
 
         def fake(url, key, job, tokens, timeout):
@@ -361,3 +373,52 @@ class Offline(unittest.TestCase):
                         "test.invalid",
                         models[:1],
                     )
+
+    def test_review_admission(self):
+        import tempfile
+        from pathlib import Path
+
+        with (
+            tempfile.TemporaryDirectory() as d,
+            patch.object(c, "STATE", Path(d)),
+            patch.object(c, "discover") as discover,
+            patch.object(
+                c, "consult", return_value={"status": 200, "verified": False}
+            ) as send,
+        ):
+            env = dict(
+                self.env,
+                SWARM_ENABLED="true",
+                APEXIE_APPROVED_HOST="test.invalid",
+                SWARM_MAX_CONCURRENCY="1",
+            )
+            models = env["APEXIE_MODELS"].split(",")[:2]
+            for updates in [
+                {},
+                {
+                    "APEXIE_INCLUDED_MODELS": env["APEXIE_MODELS"],
+                    "APEXIE_REQUEST_CAP": "1",
+                },
+            ]:
+                with self.assertRaises(ValueError):
+                    c.pilot(
+                        dict(env, **updates),
+                        "parallel",
+                        "APEXIE",
+                        "test.invalid",
+                        models,
+                    )
+            discover.assert_not_called()
+            result = c.pilot(
+                dict(
+                    env,
+                    APEXIE_INCLUDED_MODELS=env["APEXIE_MODELS"],
+                    APEXIE_REQUEST_CAP="5",
+                ),
+                "parallel",
+                "APEXIE",
+                "test.invalid",
+                models,
+            )
+            self.assertFalse(result["passed"])
+            self.assertEqual(send.call_count, 1)

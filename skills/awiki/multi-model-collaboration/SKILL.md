@@ -62,3 +62,11 @@ is the trust anchor. Do not trust values supplied by a repository or a model.
 The inventory cache lasts 900 seconds. Duplicate jobs are blocked for 300 seconds.
 HTTP failures trip a 60-second cooldown. Local state is checkout-specific and
 does not coordinate other machines. Never reset it to replenish mission budgets.
+
+Live calls additionally require independent operator attestation. Configure
+APEXIE_INCLUDED_MODELS or ALIBABA_PREPAID_MODELS as exact comma-separated IDs
+verified under the relevant subscription, never by copying discovery results.
+Set APEXIE_REQUEST_CAP (1–50) or ALIBABA_REQUEST_CAP (1–10) to the approved
+total requests for this checkout, including discovery and prior usage.
+These are operator limits, not measured credit balances. Leave unset for offline
+use or whenever remaining quota is uncertain. Reservations survive failures.

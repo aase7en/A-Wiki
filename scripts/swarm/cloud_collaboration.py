@@ -180,7 +180,7 @@ def assess(case):
     )
 
 
-def admit(db, provider, hashes, now):
+def admit(db, provider, hashes, now, cap=50):
     import sqlite3
 
     with sqlite3.connect(db) as conn:
@@ -191,7 +191,7 @@ def admit(db, provider, hashes, now):
         count = conn.execute(
             "SELECT count(*) FROM mission WHERE p=?", (provider,)
         ).fetchone()[0]
-        if count + len(hashes) > {"APEXIE": 50, "ALIBABA": 10}[provider]:
+        if count + len(hashes) > min(cap, {"APEXIE": 50, "ALIBABA": 10}[provider]):
             raise ValueError("mission cap")
         for digest in hashes:
             if conn.execute(
@@ -283,6 +283,7 @@ def discover(db, provider, base, key, models, limits):
         if row and 0 <= now - row[0] < 900:
             ids = json.loads(row[1])
         else:
+            admit(db, provider, ["inventory:" + provider], now, limits["REQUEST_CAP"])
             reserve(db, provider, limits["MAX_RPM"], 1, now)
             try:
                 with request_json(
@@ -482,8 +483,22 @@ def pilot(env, mode, provider, host, models, design=False, case=None, scenario=N
             r"https://[a-zA-Z0-9.-]+(/[a-zA-Z0-9._-]+)*", base
         ):
             raise ValueError("require independent Cloud domain binding")
+        inclusion = (
+            "APEXIE_INCLUDED_MODELS"
+            if provider == "APEXIE"
+            else "ALIBABA_PREPAID_MODELS"
+        )
+        entitled = {
+            item.strip() for item in env.get(inclusion, "").split(",") if item.strip()
+        }
+        if not set(models).issubset(entitled):
+            raise ValueError("missing approved plan membership")
+        cap = limit(
+            env.get(provider + "_REQUEST_CAP", ""), 50 if provider == "APEXIE" else 10
+        )
+        limits["REQUEST_CAP"] = cap
+        admit(db, provider, hashes, time.time(), cap)
         discover(db, provider, base, key, models, limits)
-        admit(db, provider, hashes, time.time())
         with ThreadPoolExecutor(cfg["concurrency"]) as pool:
             events = []
             for offset in range(0, len(jobs), cfg["concurrency"]):
@@ -507,7 +522,13 @@ def pilot(env, mode, provider, host, models, design=False, case=None, scenario=N
                         batch,
                     )
                 )
-                if any(e.get("status", 200) != 200 for e in events):
+                if any(
+                    e.get("status", 200) != 200
+                    or not (
+                        e.get("untrusted_proposal") if design else e.get("verified")
+                    )
+                    for e in events
+                ):
                     circuit.touch()
                     break
     for event in events:

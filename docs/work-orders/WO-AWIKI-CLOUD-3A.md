@@ -68,3 +68,9 @@ System Chromium sandbox enabled: 78/79 E2E passed; two expired entries violate
 the invitation spec's single-match assumption. No product changes.
 Registration and setup validated locally. Launch discovery in a new Cloud session
 unverified. Keep live admission operator-controlled. Await PR review before merge.
+
+PR #111 review of e7ae0865 blocked on plan membership, discovery budget and
+failed responses allowing later batches. Added operator-attested exact lists,
+checkout caps covering inventory and abort on unverified responses. RED→GREEN:
+pytest cloud_collaboration/model_policy/provider_registry/council_room/skill_route_fallback
+99 passed. No additional live requests. Require independent review of new HEAD.
