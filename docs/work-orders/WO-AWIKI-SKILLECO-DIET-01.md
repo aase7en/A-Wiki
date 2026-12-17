@@ -151,4 +151,3 @@ git diff --check
 - Exact source candidate before this checkpoint commit: `51476a2e`.
 - Next safe action: publish this checkpoint and freeze the resulting exact branch
   head for draft-PR review and CI.
-
