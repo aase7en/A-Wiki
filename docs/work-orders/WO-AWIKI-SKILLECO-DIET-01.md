@@ -106,4 +106,19 @@ git diff --check
 - No source mutation yet.
 - Next safe action: commit and push this Work Order plus its conductor claim row,
   then create RED tests for the profile policy layer.
+### 2026-12-17 — Phase B/C policy + benchmark checkpoint
 
+- Candidate commit: `e7d25531` on `codex/skill-diet-20261217`.
+- RED evidence: 14 expected policy/benchmark failures, 1 fixture contract pass.
+- GREEN evidence: 121 focused/related tests PASS across profile policy, benchmark,
+  skill cards, Claude route hook, MCP skill_route, and neural-spine MCP.
+- Migrated user-journey fallback assertion PASS on the default-vs-guided behavior.
+- Offline benchmark: 14 matched cases; native-minimal 0 candidates / 28 JSON bytes;
+  balanced-on-demand 8 candidates / 1,625 bytes / 6 auto-load hints;
+  guided-when-proven 12 candidates / 2,357 bytes / 6 auto-load hints.
+- Provider tokens/billing and model-answer quality remain UNAVAILABLE/NOT_MEASURED.
+- `py_compile`, sample CLI profile output, and `git diff --check` PASS.
+- Canonical `routing.py`, `skills-registry.json`, generated surfaces, and hooks
+  registry were not modified.
+- Next safe action: run canonical surface validators and the broader related
+  regression matrix against exact candidate `e7d25531`.
