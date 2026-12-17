@@ -71,7 +71,9 @@ AWIKI_SKILL_PROFILE_PROJECT_AWIKI=balanced-on-demand
 Every selection can expose `profile`, `profile_source`, `reason`,
 `auto_load_candidate`, a bounded body pointer, and bounded skip reasons. A
 candidate remains a suggestion, never permission to execute a skill or bypass a
-Work Order/claim.
+Work Order/claim. Skills declared with `invocation: manual` never receive
+`auto_load_candidate`, even when an explicit trigger surfaces them under
+`guided-when-proven`; they still require explicit invocation.
 
 ## Hard guard boundary
 
@@ -108,6 +110,7 @@ These are policy-layer measurements, not an A/B benchmark of answer correctness.
 The new module and consumers are additive. Revert the WO commit to restore direct
 `routing.route()` calls. No registry row, generated surface, external service, or
 account-level plugin setting is changed by this policy layer.
+
 ## Phase A recovery evidence (2026-12-17)
 
 Exact authority at review time: `origin/main@7fd0297d`, registry blob

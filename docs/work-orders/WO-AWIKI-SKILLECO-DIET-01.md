@@ -151,3 +151,20 @@ git diff --check
 - Exact source candidate before this checkpoint commit: `51476a2e`.
 - Next safe action: publish this checkpoint and freeze the resulting exact branch
   head for draft-PR review and CI.
+
+### 2026-12-17 — manual-skill auto-load hardening
+
+- Follow-up review finding on `5875147c`: a manual-invocation skill surfaced by an
+  explicit trigger could still receive `auto_load_candidate=True`.
+- `scripts/skills_registry/routing_profiles.py` now requires `invocation == "auto"`
+  before setting `auto_load_candidate`; explicit invocation remains a suggestion,
+  never automatic body loading for manual specialists.
+- Added `test_manual_skill_never_receives_auto_load_flag_even_with_explicit_trigger`
+  and documented the contract in `docs/architecture/skill-routing-profiles.md`.
+- Verification on the working tree: `tests/test_skill_routing_profiles.py` 13 PASS;
+  canonical `--validate` / `--check` PASS (14 surfaces); `verify-skill-surfaces`
+  PASS (250 total, 203 canonical, 47 deprecated, 23 triggered); privacy scan and
+  `git diff --check` PASS.
+- Next safe action: commit and push this hardening, then run the full targeted
+  regression matrix and freeze the resulting exact SHA for independent review and
+  hosted CI.

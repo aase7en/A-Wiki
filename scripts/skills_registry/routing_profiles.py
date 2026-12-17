@@ -266,7 +266,11 @@ def select_skills(
             skipped.append({"name": name, "reason": "SPINE_FALLBACK_DISABLED"})
             continue
 
-        auto_load = policy.auto_load_explicit and reason == "EXPLICIT_TRIGGER"
+        auto_load = (
+            policy.auto_load_explicit
+            and reason == "EXPLICIT_TRIGGER"
+            and invocation == "auto"
+        )
         candidates.append(_candidate(
             skill, score=score, reason=reason, auto_load=auto_load))
         if len(candidates) >= requested:

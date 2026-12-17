@@ -170,3 +170,27 @@ def test_hard_hooks_are_not_controlled_by_optional_profiles():
 
     assert rp.HARD_GUARD_BOUNDARY.startswith("HOOKS_OUTSIDE_PROFILE")
     assert "disable" in rp.HARD_GUARD_BOUNDARY
+
+
+def test_manual_skill_never_receives_auto_load_flag_even_with_explicit_trigger():
+    from skills_registry import routing_profiles as rp
+
+    registry = _registry()
+    registry.skills.append({
+        "name": "thai-domestic-invoice",
+        "status": "canonical",
+        "invocation": "manual",
+        "description": "Create a Thai domestic invoice",
+        "domain": ["thai"],
+        "triggers": ["domestic invoice"],
+        "path": "skills/claude-thai/thai-domestic-invoice/SKILL.md",
+        "invocation_hint": "/thai-domestic-invoice",
+        "a_phase": "implement",
+    })
+    out = rp.select_skills(
+        registry, "create a domestic invoice", profile="guided-when-proven")
+    candidate = next(
+        item for item in out["candidates"]
+        if item["name"] == "thai-domestic-invoice")
+    assert candidate["reason"] == "EXPLICIT_TRIGGER"
+    assert candidate["auto_load_candidate"] is False
