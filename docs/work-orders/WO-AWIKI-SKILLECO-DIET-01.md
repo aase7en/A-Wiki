@@ -1,6 +1,6 @@
 # WO-AWIKI-SKILLECO-DIET-01 — model-native skill routing profiles (Issue #76)
 
-Status: CLAIMED / PHASE_A_EVIDENCE
+Status: CLAIMED / PHASE_E_VERIFICATION
 Owner: codex
 Claimed: 2026-12-17 Asia/Bangkok
 Branch: codex/skill-diet-20261217
@@ -20,8 +20,11 @@ than duplicating match logic. Measure the policy before claiming token savings.
 
 1. Four explicit profiles: `native-minimal`, `balanced-on-demand`,
    `guided-when-proven`, and `manual-specialist`.
-2. Deterministic precedence for explicit request, environment, project, task,
-   model, agent, then repository default. Invalid values fail closed.
+2. Deterministic precedence: `explicit > project > task > model > agent >
+   global env > default`. Invalid explicit values raise
+   `ProfileConfigurationError`; invalid environment values fail closed to
+   `native-minimal` with a bounded warning. A non-positive `limit` returns no
+   candidates (`LIMIT_ZERO`).
 3. `native-minimal` returns zero optional skills and never invokes the generic
    `a-flow` fallback.
 4. `balanced-on-demand` permits explicit candidates and description-based
@@ -99,6 +102,36 @@ git diff --check
   The target `.claude/hooks/*` files exist. No tracked repo fix is made here.
 - SundayMCP was not exposed as a tool in this session. Direct local PowerShell,
   Git, GitHub CLI, and repository scripts were used; no RDC was used.
+- Full inventory, path-gap list, runtime harness inventory, and the 33-entry
+  shortlist matrix live in `docs/architecture/skill-routing-profiles.md`.
+- Registry detail: 23 canonical entries have positive `triggers`, 180 have
+  none, and 2 have `negative_triggers`; 0/250 entries have an `owner` field
+  (per-skill ownership is UNKNOWN; work ownership is tracked in `COLLAB.md`).
+- Git tree: 1,254 tracked `SKILL.md` paths (767 under
+  `skills/_upstream/ecc/**`, 487 elsewhere); 238 match a registry `path`
+  directly and 1,016 do not. Path integrity: 238 entries resolve to tracked
+  `SKILL.md`, 4 to tracked agent markdown, and 8 to no tracked file
+  (`skills/ecosystem/tdd-workflow/SKILL.md`, three `~/.claude/skills/...`,
+  four `~/.codex/skills/.system/...`) — recorded as `INVENTORY_GAP`, not
+  deleted.
+- Read-only local harness inventory: Codex user skills 2 entries / 1 symlink;
+  Agents user skills 289 / 0; Claude user skills 1 symlink; Kilo user skills
+  12 / 1. macOS runtime inventory was not reachable in this session: UNKNOWN.
+- External existence check: Superpowers and pStack were not found in the
+  repository, inspected user skill directories, or inspected Codex plugin
+  cache; a cached external `engineering-suite-grill-me` exists outside this
+  workstream's authority. The canonical equivalent is `grill-with-docs`; no
+  installation was invented and no global/account plugin was edited.
+- Shortlist outcome: the earlier Issue #76 list (33 candidates, 2 protected:
+  `awiki-brain-improvement-gate`, `domain-modeling`) was re-evaluated at this
+  SHA. No approved duplicate set exists, so this PR performs no
+  deprecation/alias batch and no registry mutation; matrix dispositions are
+  recommendations only.
+- Known baseline failure (out of scope):
+  `tests/test_render_kilo_config.py::test_render_expands_skills_paths_from_generated`
+  fails on this Windows checkout because `_expand_skills_paths` in
+  `scripts/lib/render_kilo_config.py` emits mixed path separators. Both files
+  are unmodified by this PR (verified against `origin/main`); not fixed here.
 
 ## Checkpoints
 

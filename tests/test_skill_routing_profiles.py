@@ -194,3 +194,90 @@ def test_manual_skill_never_receives_auto_load_flag_even_with_explicit_trigger()
         if item["name"] == "thai-domestic-invoice")
     assert candidate["reason"] == "EXPLICIT_TRIGGER"
     assert candidate["auto_load_candidate"] is False
+
+
+def test_resolve_profile_state_fails_closed_for_invalid_env():
+    from skills_registry import routing_profiles as rp
+
+    resolved, source, warning = rp.resolve_profile_state(
+        profile=None, env={"AWIKI_SKILL_PROFILE": "made-up"})
+    assert (resolved, source) == ("native-minimal", "invalid")
+    assert warning and "unknown routing profile" in warning
+
+
+def _starvation_registry():
+    skills = []
+    for index in range(15):
+        skills.append({
+            "name": f"auto-{index:02d}",
+            "status": "canonical",
+            "invocation": "auto",
+            "description": "alpha beta workflow automation",
+            "domain": ["alpha", "beta"],
+            "triggers": ["alpha beta"],
+            "path": f"skills/auto/auto-{index:02d}/SKILL.md",
+            "invocation_hint": f"/auto-{index:02d}",
+            "a_phase": "implement",
+        })
+    skills.append({
+        "name": "thai-specialist",
+        "status": "canonical",
+        "invocation": "manual",
+        "description": "alpha beta specialist workflow",
+        "domain": ["thai", "specialist"],
+        "triggers": ["specialist"],
+        "path": "skills/claude-thai/thai-specialist/SKILL.md",
+        "invocation_hint": "/thai-specialist",
+        "a_phase": "implement",
+    })
+    return SimpleNamespace(skills=skills)
+
+
+def test_manual_specialist_is_not_starved_by_many_higher_ranked_auto_skills():
+    from skills_registry import routing_profiles as rp
+
+    out = rp.select_skills(
+        _starvation_registry(),
+        "alpha beta specialist workflow",
+        profile="manual-specialist",
+        limit=3,
+    )
+    assert [c["name"] for c in out["candidates"]] == ["thai-specialist"]
+
+
+def test_manual_specialist_description_matches_even_when_an_auto_trigger_fires():
+    from skills_registry import routing_profiles as rp
+
+    registry = _registry()
+    registry.skills.append({
+        "name": "invoice-automation",
+        "status": "canonical",
+        "invocation": "auto",
+        "description": "Invoice automation workflow",
+        "domain": ["business"],
+        "triggers": ["invoice"],
+        "path": "skills/business/invoice-automation/SKILL.md",
+        "invocation_hint": "/invoice-automation",
+        "a_phase": "implement",
+    })
+    out = rp.select_skills(
+        registry, "thai invoice specialist", profile="manual-specialist")
+    assert [c["name"] for c in out["candidates"]] == ["thai-invoice"]
+
+
+def test_limit_zero_returns_no_candidates_and_explicit_decision():
+    from skills_registry import routing_profiles as rp
+
+    out = rp.select_skills(
+        _registry(), "debug this bug", profile="balanced-on-demand", limit=0)
+    assert out["candidates"] == []
+    assert out["decision"] == "LIMIT_ZERO"
+
+
+def test_negative_limit_returns_no_candidates_and_explicit_decision():
+    from skills_registry import routing_profiles as rp
+
+    out = rp.select_skills(
+        _registry(), "debug this bug", profile="balanced-on-demand", limit=-5)
+    assert out["candidates"] == []
+    assert out["decision"] == "LIMIT_ZERO"

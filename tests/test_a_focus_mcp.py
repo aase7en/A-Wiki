@@ -139,6 +139,45 @@ class TestSkillRoute:
         assert ns.tool_skill_route({}) == []
 
 
+    def test_explain_mode_reports_no_match_decision_and_guard_boundary(self):
+        out = ns.tool_skill_route({
+            "text": "hello",
+            "profile": "balanced-on-demand",
+            "explain": True,
+        })
+        assert out["profile"] == "balanced-on-demand"
+        assert out["decision"] == "NO_MATCH"
+        assert out["candidates"] == []
+        assert out["hard_guard_boundary"].startswith("HOOKS_OUTSIDE_PROFILE")
+
+    def test_explain_mode_surfaces_native_minimal_disabled_decision(self):
+        out = ns.tool_skill_route({
+            "text": "ช่วยแก้บั๊กหน่อย",
+            "profile": "native-minimal",
+            "explain": True,
+        })
+        assert out["profile"] == "native-minimal"
+        assert out["decision"] == "OPTIONAL_SKILLS_DISABLED"
+        assert out["candidates"] == []
+
+    def test_explain_mode_keeps_bounded_skip_reasons(self):
+        out = ns.tool_skill_route({
+            "text": "create Thai invoice",
+            "profile": "balanced-on-demand",
+            "explain": True,
+        })
+        assert out["decision"] in (
+            "NO_MATCH", "SUGGEST_ONLY", "AUTO_LOAD_CANDIDATE")
+        assert "MANUAL_PROFILE_REQUIRED" in {
+            item["reason"] for item in out["skipped"]}
+
+    def test_explain_mode_empty_text_still_returns_profile_decision(self):
+        out = ns.tool_skill_route({
+            "text": "", "profile": "native-minimal", "explain": True})
+        assert out["profile"] == "native-minimal"
+        assert out["decision"] == "NO_MATCH"
+
+
 class TestToolsRegistration:
     @pytest.mark.parametrize(
         "name",
@@ -178,3 +217,9 @@ class TestToolsRegistration:
                 f"{name} did not reach the MCP server's TOOLS — the neural-spine "
                 f"merge in mcp-wiki-server.py probably swallowed an exception"
             )
+
+
+    def test_skill_route_schema_exposes_explain_and_profile(self):
+        props = ns.TOOLS["skill_route"]["inputSchema"]["properties"]
+        assert props["explain"]["type"] == "boolean"
+        assert "profile" in props

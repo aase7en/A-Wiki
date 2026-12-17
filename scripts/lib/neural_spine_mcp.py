@@ -325,10 +325,11 @@ def _focus_path() -> Path:
     return _FOCUS_DIR / f"a-focus-{sid}.json"
 
 
-def tool_skill_route(args: dict) -> list[dict]:
+def tool_skill_route(args: dict):
     """Rank optional skills through the canonical router plus Issue #76 policy."""
-    text = args.get("text") or args.get("prompt") or ""
-    if not text.strip():
+    text = str(args.get("text") or args.get("prompt") or "")
+    explain = bool(args.get("explain"))
+    if not text.strip() and not explain:
         return []
     routing = _routing()
     reg = _registry()
@@ -358,6 +359,20 @@ def tool_skill_route(args: dict) -> list[dict]:
             "reason": candidate["reason"],
             "auto_load_candidate": candidate["auto_load_candidate"],
         })
+    if explain:
+        explanation = {
+            "source": selection["source"],
+            "profile": selection["profile"],
+            "profile_source": selection["profile_source"],
+            "decision": selection["decision"],
+            "full_skill_bodies_loaded": selection["full_skill_bodies_loaded"],
+            "candidates": out,
+            "skipped": selection["skipped"],
+            "hard_guard_boundary": selection["hard_guard_boundary"],
+        }
+        if "warning" in selection:
+            explanation["warning"] = selection["warning"]
+        return explanation
     return out
 
 
@@ -735,11 +750,12 @@ TOOLS: dict[str, dict[str, Any]] = {
     "skill_route": {
         "fn": tool_skill_route,
         "description": (
-            "Pick the right A-Wiki skill for a request. Matches the text against the "
-            "machine-readable `triggers` in skills-registry.json (Thai substring + "
-            "ASCII prefix-boundary) and returns ranked candidates with their "
-            "invocation hint. Empty list means nothing matched — fall back to "
-            "/A-Think rather than guessing. Read-only."
+            "Pick the right A-Wiki skill for a request under routing profiles. "
+            "Matches the text against the canonical skills-registry.json matcher "
+            "and returns bounded candidates with their invocation hint. Pass "
+            "`explain: true` for the profile decision, skip reasons, and guard "
+            "boundary. Empty list means no optional skill matched — fall back to "
+            "native reasoning rather than guessing. Read-only."
         ),
         "inputSchema": {
             "type": "object",
@@ -751,6 +767,14 @@ TOOLS: dict[str, dict[str, Any]] = {
                 "model": {"type": "string"},
                 "task": {"type": "string"},
                 "project": {"type": "string"},
+                "explain": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": (
+                        "Return the profile decision, skip reasons, and candidates "
+                        "instead of a bare list."
+                    ),
+                },
             },
             "required": ["text"],
         },

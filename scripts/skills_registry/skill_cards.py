@@ -66,26 +66,65 @@ def build_cards(
     auto_load_candidate is a *read-the-skill-body* hint, never execution permission.
     """
     is_query = query is not None
-    capped = max(1, min(int(limit), 3 if is_query else 10))
+    capped = min(max(int(limit), 0), 3 if is_query else 10)
     skills = {s["name"]: s for s in (getattr(registry, "skills", []) or [])
               if isinstance(s, dict) and s.get("status") == "canonical"
               and isinstance(s.get("name"), str)}
     cards: list[dict[str, Any]] = []
     if not is_query:
-        for name in core_names:
+        resolved, profile_source, warning = routing_profiles.resolve_profile_state(
+            profile, agent=agent, model=model, task=task, project=project, env=env)
+        base = {
+            "source": "skills-registry.json via canonical routing.route",
+            "profile": resolved,
+            "profile_source": profile_source,
+            "full_skill_bodies_loaded": 0,
+            "hard_guard_boundary": routing_profiles.HARD_GUARD_BOUNDARY,
+        }
+        if warning:
+            return {
+                **base,
+                "decision": "INVALID_PROFILE_NATIVE_MINIMAL",
+                "policy_decision": "INVALID_PROFILE_NATIVE_MINIMAL",
+                "cards": [],
+                "skipped": [],
+                "warning": warning,
+            }
+        policy = routing_profiles.PROFILES[resolved]
+        if policy.max_candidates == 0:
+            return {
+                **base,
+                "decision": "OPTIONAL_SKILLS_DISABLED",
+                "policy_decision": "OPTIONAL_SKILLS_DISABLED",
+                "cards": [],
+                "skipped": [],
+            }
+        if capped == 0:
+            return {
+                **base,
+                "decision": "DISCOVER_ONLY",
+                "policy_decision": "LIMIT_ZERO",
+                "cards": [],
+                "skipped": [],
+            }
+        catalog_names = core_names
+        if policy.manual_only:
+            catalog_names = [
+                name for name in core_names
+                if name in skills and skills[name].get("invocation") == "manual"
+            ]
+        for name in catalog_names:
             if name in skills:
                 cards.append(_card(skills[name], match="CORE_CATALOG", score=0,
                                    auto_load_candidate=False))
             if len(cards) >= capped:
                 break
         return {
-            "source": "skills-registry.json via canonical routing.route",
-            "profile": profile or routing_profiles.DEFAULT_PROFILE,
+            **base,
             "decision": "DISCOVER_ONLY",
-            "full_skill_bodies_loaded": 0,
+            "policy_decision": "DISCOVER_ONLY",
             "cards": cards,
             "skipped": [],
-            "hard_guard_boundary": routing_profiles.HARD_GUARD_BOUNDARY,
         }
 
     selection = routing_profiles.select_skills(
@@ -104,8 +143,10 @@ def build_cards(
     return {
         "source": "skills-registry.json via canonical routing.route",
         "profile": selection["profile"],
-        "decision": ("NO_AUTO_SELECT" if selection["decision"] == "NO_MATCH"
-                      else selection["decision"]),
+        "profile_source": selection["profile_source"],
+        "decision": ("NO_AUTO_SELECT"
+                     if selection["decision"] in ("NO_MATCH", "LIMIT_ZERO")
+                     else selection["decision"]),
         "policy_decision": selection["decision"],
         "full_skill_bodies_loaded": 0,
         "cards": cards,

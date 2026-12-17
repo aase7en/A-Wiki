@@ -137,3 +137,53 @@ def test_default_catalog_is_small_and_read_only():
     assert out["decision"] == "DISCOVER_ONLY"
     assert len(out["cards"]) <= 8
     assert all(not c["auto_load_candidate"] for c in out["cards"])
+
+
+def test_catalog_mode_honors_native_minimal(registry):
+    out = build_cards(registry, query=None, profile="native-minimal")
+    assert out["cards"] == []
+    assert out["decision"] == "OPTIONAL_SKILLS_DISABLED"
+    assert out["profile"] == "native-minimal"
+
+
+def test_catalog_mode_validates_invalid_explicit_profile(registry):
+    with pytest.raises(ValueError, match="unknown routing profile"):
+        build_cards(registry, query=None, profile="made-up")
+
+
+def test_catalog_mode_invalid_env_fails_closed(registry):
+    out = build_cards(
+        registry, query=None, profile=None,
+        env={"AWIKI_SKILL_PROFILE": "made-up"})
+    assert out["profile"] == "native-minimal"
+    assert out["cards"] == []
+    assert out["decision"] == "INVALID_PROFILE_NATIVE_MINIMAL"
+    assert "unknown routing profile" in out["warning"]
+
+
+def test_catalog_mode_manual_specialist_only_lists_manual_cards(registry):
+    out = build_cards(
+        registry, query=None, core_names=("debugger", "interview"),
+        profile="manual-specialist")
+    assert [c["name"] for c in out["cards"]] == ["interview"]
+
+
+def test_catalog_mode_reports_profile_source(registry):
+    out = build_cards(
+        registry, query=None,
+        env={"AWIKI_SKILL_PROFILE": "guided-when-proven"})
+    assert out["profile"] == "guided-when-proven"
+    assert out["profile_source"] == "environment"
+
+
+def test_query_limit_zero_returns_no_cards(registry):
+    out = build_cards(registry, query="fix crash", limit=0)
+    assert out["cards"] == []
+    assert out["decision"] == "NO_AUTO_SELECT"
+    assert out["policy_decision"] == "LIMIT_ZERO"
+
+
+def test_query_mode_reports_profile_source(registry):
+    out = build_cards(registry, query="fix crash", profile="native-minimal")
+    assert out["profile"] == "native-minimal"
+    assert out["profile_source"] == "explicit"

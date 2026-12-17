@@ -116,21 +116,16 @@ def resolve_profile(
     Specific context overrides outrank the process-wide ``AWIKI_SKILL_PROFILE``.
     Unknown values raise so callers cannot silently claim a profile was applied.
     """
-    environment = os.environ if env is None else env
-    if explicit:
-        return _validate_profile(explicit, "explicit request")
+    resolved, _source = _profile_and_source(
+        explicit, agent=agent, model=model, task=task, project=project, env=env)
+    return resolved
 
-    candidates = (
-        ("project", _specific_env(environment, "project", project)),
-        ("task", _specific_env(environment, "task", task)),
-        ("model", _specific_env(environment, "model", model)),
-        ("agent", _specific_env(environment, "agent", agent)),
-        ("environment", str(environment.get("AWIKI_SKILL_PROFILE", "")).strip() or None),
-    )
-    for source, value in candidates:
-        if value:
-            return _validate_profile(value, source)
-    return DEFAULT_PROFILE
+
+class _RegistryView:
+    """Minimal registry shape ``routing.route`` needs for a filtered skill pool."""
+
+    def __init__(self, skills: list[dict[str, Any]]) -> None:
+        self.skills = skills
 
 
 def _candidate_reason(skill: dict[str, Any], text: str, score: int) -> str:
@@ -198,6 +193,31 @@ def _profile_and_source(
     return DEFAULT_PROFILE, "default"
 
 
+def resolve_profile_state(
+    profile: str | None = None,
+    *,
+    agent: str | None = None,
+    model: str | None = None,
+    task: str | None = None,
+    project: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> tuple[str, str, str | None]:
+    """Resolve a profile for selection APIs with fail-closed environment errors.
+
+    An explicit unknown profile raises ``ProfileConfigurationError``; an unknown
+    environment override fails closed to ``native-minimal`` and returns the
+    warning string so callers can explain the decision.
+    """
+    try:
+        resolved, source = _profile_and_source(
+            profile, agent=agent, model=model, task=task, project=project, env=env)
+        return resolved, source, None
+    except ProfileConfigurationError as exc:
+        if profile:
+            raise
+        return "native-minimal", "invalid", str(exc)
+
+
 def select_skills(
     registry: Any,
     text: str,
@@ -214,16 +234,14 @@ def select_skills(
 
     ``native-minimal`` never calls ``routing.route`` and therefore cannot return
     the generic ``a-flow`` fallback. An unknown environment override fails closed
-    to native-minimal; an unknown explicit argument raises.
+    to native-minimal; an unknown explicit argument raises. A non-positive
+    ``limit`` returns no candidates with decision ``LIMIT_ZERO``.
     """
-    try:
-        resolved, source = _profile_and_source(
-            profile, agent=agent, model=model, task=task, project=project, env=env)
-    except ProfileConfigurationError as exc:
-        if profile:
-            raise
+    resolved, source, warning = resolve_profile_state(
+        profile, agent=agent, model=model, task=task, project=project, env=env)
+    if warning:
         return _disabled(
-            "native-minimal", "invalid", warning=str(exc),
+            "native-minimal", "invalid", warning=warning,
             decision="INVALID_PROFILE_NATIVE_MINIMAL")
 
     policy = PROFILES[resolved]
@@ -232,14 +250,34 @@ def select_skills(
     if policy.max_candidates == 0:
         return _disabled(resolved, source)
 
-    requested = max(1, min(int(limit), policy.max_candidates))
-    raw_limit = max(requested, min(12, requested * 4))
-    raw_hits = routing.route(registry, text, limit=raw_limit)
-    by_name = {
-        skill.get("name"): skill
-        for skill in (getattr(registry, "skills", []) or [])
-        if isinstance(skill, dict) and skill.get("status") == "canonical"
-    }
+    requested = min(max(int(limit), 0), policy.max_candidates)
+    if requested == 0:
+        return _disabled(resolved, source, decision="LIMIT_ZERO")
+
+    canonical = [
+        skill for skill in (getattr(registry, "skills", []) or [])
+        if isinstance(skill, dict)
+        and skill.get("status") == "canonical"
+        and isinstance(skill.get("name"), str)
+    ]
+    by_name = {skill["name"]: skill for skill in canonical}
+
+    # ``routing.route`` truncates to ``limit`` before we apply profile policy.
+    # Passing the full canonical pool size avoids starving eligible candidates
+    # (for example a manual specialist ranked below many higher-scored auto
+    # skills). ``manual-specialist`` also gives the canonical matcher only the
+    # manual pool so an auto-skill trigger hit cannot suppress manual
+    # description discovery.
+    if policy.manual_only:
+        match_pool = [
+            skill for skill in canonical if skill.get("invocation") == "manual"
+        ]
+        matcher_registry: Any = _RegistryView(match_pool)
+    else:
+        match_pool = canonical
+        matcher_registry = registry
+    raw_limit = max(requested, len(match_pool))
+    raw_hits = routing.route(matcher_registry, text, limit=raw_limit)
 
     candidates: list[dict[str, Any]] = []
     skipped: list[dict[str, str]] = []
@@ -304,5 +342,6 @@ __all__ = [
     "ProfileConfigurationError",
     "ProfilePolicy",
     "resolve_profile",
+    "resolve_profile_state",
     "select_skills",
 ]
