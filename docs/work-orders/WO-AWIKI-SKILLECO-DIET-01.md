@@ -132,3 +132,23 @@ git diff --check
 - Claim scope was published before the source/test change.
 - Next safe action: add the failing full-CRLF render regression, then make the
   renderer preserve the source file's dominant line ending.
+### 2026-12-17 — canonical verification checkpoint
+
+- Scope amendment published as `e045691a`; renderer/test fix committed as
+  `51476a2e` after the full-CRLF regression failed as expected.
+- `python scripts/regen-skill-surfaces.py --validate`: PASS.
+- `python scripts/regen-skill-surfaces.py --check`: PASS, 14 surfaces match.
+- `python scripts/verify-skill-surfaces.py --json`: PASS, 250 total / 203
+  canonical / 47 deprecated / 203 visible / 23 triggered.
+- `tests/test_kilo_surface.py`: 19 PASS on Windows, including full CRLF equality
+  and portable atomic file-mode preservation.
+- Broader related run: 406 passed, 1 skipped, 1 unrelated failure in
+  `tests/test_hook_policy.py` because the tracked `.codex/hooks` symlink is
+  materialised as a text placeholder under Windows `core.symlinks=false`.
+  `.claude/hooks/*` exists and the GitHub Linux path remains authoritative.
+- `python scripts/check-privacy.py`: PASS.
+- `git diff --check`: PASS.
+- Exact source candidate before this checkpoint commit: `51476a2e`.
+- Next safe action: publish this checkpoint and freeze the resulting exact branch
+  head for draft-PR review and CI.
+
