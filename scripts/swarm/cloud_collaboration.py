@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import sqlite3
 from urllib.parse import urlsplit
 
 if __package__ in (None, ""):
@@ -181,7 +182,6 @@ def assess(case):
 
 
 def admit(db, provider, hashes, now, cap=50):
-    import sqlite3
 
     with sqlite3.connect(db) as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -237,7 +237,7 @@ def main():
                 args.case,
                 args.scenario,
             )
-        except (ValueError, OSError, model_policy.PolicyError):
+        except (ValueError, OSError, sqlite3.Error, model_policy.PolicyError):
             parser.error("blocked")
         print(json.dumps(report))
         sys.exit(0 if report.get("passed") or report.get("collected") else 1)
@@ -253,7 +253,6 @@ def main():
 
 
 def reserve(db, provider, rpm, count, now):
-    import sqlite3
 
     with sqlite3.connect(db) as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -269,7 +268,6 @@ def reserve(db, provider, rpm, count, now):
 
 def discover(db, provider, base, key, models, limits):
     """Cache public inventory membership only. Admission is separate."""
-    import sqlite3
     import time
 
     now = time.time()
@@ -386,7 +384,7 @@ def consult(url, key, job, tokens, timeout):
 
 
 def pilot(env, mode, provider, host, models, design=False, case=None, scenario=None):
-    import fcntl
+    from contextlib import closing
     import time
     from concurrent.futures import ThreadPoolExecutor
 
@@ -464,8 +462,9 @@ def pilot(env, mode, provider, host, models, design=False, case=None, scenario=N
     limits = info["limits"]
     state = STATE
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with (state / "lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    # Dedicated SQLite transaction stays exclusive across the entire dispatch.
+    with closing(sqlite3.connect(state / "dispatch.db", timeout=5)) as lock:
+        lock.execute("BEGIN EXCLUSIVE")
         import hashlib
 
         db = state / "calls.db"
@@ -498,7 +497,11 @@ def pilot(env, mode, provider, host, models, design=False, case=None, scenario=N
         )
         limits["REQUEST_CAP"] = cap
         admit(db, provider, hashes, time.time(), cap)
-        discover(db, provider, base, key, models, limits)
+        try:
+            discover(db, provider, base, key, models, limits)
+        except (ValueError, OSError, sqlite3.Error):
+            circuit.touch()
+            raise ValueError("discovery blocked") from None
         with ThreadPoolExecutor(cfg["concurrency"]) as pool:
             events = []
             for offset in range(0, len(jobs), cfg["concurrency"]):

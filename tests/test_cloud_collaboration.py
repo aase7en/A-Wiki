@@ -422,3 +422,24 @@ class Offline(unittest.TestCase):
             )
             self.assertFalse(result["passed"])
             self.assertEqual(send.call_count, 1)
+
+    def test_discovery_failure_cools_provider(self):
+        import tempfile
+        from pathlib import Path
+
+        env = dict(
+            self.env,
+            SWARM_ENABLED="true",
+            APEXIE_APPROVED_HOST="test.invalid",
+            APEXIE_INCLUDED_MODELS=self.env["APEXIE_MODELS"],
+            APEXIE_REQUEST_CAP="5",
+        )
+        with (
+            tempfile.TemporaryDirectory() as d,
+            patch.object(c, "STATE", Path(d)),
+            patch.object(c, "discover", side_effect=ValueError) as get,
+        ):
+            for model in ["deepseek-a", "deepseek-b"]:
+                with self.assertRaises(ValueError):
+                    c.pilot(env, "delegate", "APEXIE", "test.invalid", [model])
+            self.assertEqual(get.call_count, 1)

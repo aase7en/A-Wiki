@@ -74,3 +74,9 @@ failed responses allowing later batches. Added operator-attested exact lists,
 checkout caps covering inventory and abort on unverified responses. RED→GREEN:
 pytest cloud_collaboration/model_policy/provider_registry/council_room/skill_route_fallback
 99 passed. No additional live requests. Require independent review of new HEAD.
+
+PR review follow-up: independent pass on the three findings at 9c997bb4.
+GitHub P2 portability and discovery failure findings fixed with a dedicated
+exclusive SQLite transaction and cooldown on discovery failure. Regression
+previously made two discovery attempts, now one. 100 targeted tests passed.
+Final CI and exact-head review recorded on PR #111. No native Windows run.
