@@ -201,3 +201,30 @@ git diff --check
 - Next safe action: commit and push this hardening, then run the full targeted
   regression matrix and freeze the resulting exact SHA for independent review and
   hosted CI.
+
+### 2026-12-17 — profile precedence, explain contract, and catalog hardening
+
+- `resolve_profile_state()` applies the precedence `explicit > project > task >
+  model > agent > global env > default`, fails closed to `native-minimal` with a
+  bounded `warning` on invalid environment values, and raises
+  `ProfileConfigurationError` on invalid explicit values.
+- `select_skills()` matches against the full canonical pool (or a manual-only
+  pool for `manual-specialist`) so lower-ranked eligible candidates are not
+  starved by `routing.route()` top-N truncation; a non-positive `limit` yields
+  `LIMIT_ZERO`.
+- MCP `skill_route` gains `explain: true` (profile, profile_source, decision,
+  full_skill_bodies_loaded, bounded skipped reasons, hard_guard_boundary, and an
+  optional warning) while the default response remains a bare candidate list.
+  `skill_cards.build_cards()` catalog mode honors and validates profiles.
+- Verification on exact source candidate
+  `f8ad1c956fc281f9c9923ca9a088e03ca90520d6` (this checkpoint commit adds only
+  this Work Order evidence): focused profile/cards/MCP suite 115 PASS; 8-file
+  related matrix 196 PASS, 1 skipped; benchmark aggregate unchanged
+  (native-minimal 0 candidates / 28 JSON bytes; balanced-on-demand 8 / 1,625
+  bytes / 6 auto-load; guided-when-proven 12 / 2,357 bytes / 6 auto-load;
+  provider tokens, billing, and model quality UNAVAILABLE/NOT_MEASURED);
+  `regen-skill-surfaces.py --validate` PASS; `--check` PASS (14 surfaces);
+  `verify-skill-surfaces.py --json` PASS (250 total / 203 canonical / 47
+  deprecated / 23 triggered); `check-privacy.py` PASS; `git diff --check` PASS.
+- Next safe action: push this checkpoint, update PR #112 with exact-SHA
+  evidence, and obtain independent exact-SHA review plus hosted CI.
