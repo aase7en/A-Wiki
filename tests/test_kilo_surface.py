@@ -107,6 +107,22 @@ class TestKiloRuntimeContract:
         assert out[:so] == crlf[:sb]
         assert out[eo:] == crlf[eb:]
 
+    def test_render_keeps_entire_crlf_file_crlf_when_paths_match(
+            self, tmp_path, monkeypatch):
+        """A Windows checkout must not report drift solely because the
+        regenerated paths array used LF inside an otherwise CRLF file."""
+        gen = _gen()
+        reg = Registry.load(REGISTRY_PATH)
+        monkeypatch.setattr(gen, "REPO_ROOT", tmp_path)
+        kilo = tmp_path / ".kilo" / "kilo.jsonc"
+        kilo.parent.mkdir()
+        lf = RUNTIME_PATH.read_bytes().replace(b"\r\n", b"\n")
+        crlf = lf.replace(b"\n", b"\r\n")
+        kilo.write_bytes(crlf)
+        out = gen.render(reg)
+        assert out == crlf
+        assert out.count(b"\n") == out.count(b"\r\n")
+
     def test_render_rejects_duplicate_top_level_skills(
             self, tmp_path, monkeypatch):
         """terra r4 F1 regression: FIRST skills is operator-owned, LAST
@@ -215,8 +231,12 @@ class TestKiloRuntimeContract:
         kilo.write_text(json.dumps(stale, indent=2), encoding="utf-8")
         target_mode = 0o644
         kilo.chmod(target_mode)
+        mode_before = kilo.stat().st_mode
         gen.write_atomic(reg, kilo)
-        assert (kilo.stat().st_mode & 0o7777) == target_mode
+        # Windows maps chmod to its read-only bit rather than POSIX 0644; the
+        # portable contract is that the atomic replace preserves the actual
+        # pre-write mode on every platform.
+        assert kilo.stat().st_mode == mode_before
         assert len(json.loads(kilo.read_text(encoding="utf-8"))
                    ["skills"]["paths"]) > 1
 
@@ -329,7 +349,7 @@ class TestKiloRuntimeContract:
 
     def test_render_survives_unpaired_surrogate_elsewhere(
             self, tmp_path, monkeypatch):
-        """terra r7 F1: an operator-owned string containing \ud800 (valid
+        r"""terra r7 F1: an operator-owned string containing \ud800 (valid
         to json.loads) outside skills must not crash the scanner."""
         gen = _gen()
         reg = Registry.load(REGISTRY_PATH)
