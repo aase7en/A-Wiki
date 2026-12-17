@@ -116,6 +116,7 @@
 | `motion-advanced` | media | none | ecosystem | `skills/ecosystem/motion-advanced/SKILL.md` |
 | `motion-foundations` | media | none | ecosystem | `skills/ecosystem/motion-foundations/SKILL.md` |
 | `motion-patterns` | code, media | none | ecosystem | `skills/ecosystem/motion-patterns/SKILL.md` |
+| `multi-model-collaboration` | engineering | review | pipeline | `skills/awiki/multi-model-collaboration/SKILL.md` |
 | `nextjs-turbopack` | code | none | ecosystem | `skills/ecosystem/nextjs-turbopack/SKILL.md` |
 | `observability-and-instrumentation` | code, engineering, sre | ship | engineering-lifecycle | `skills/engineering-lifecycle/ship/observability-and-instrumentation/SKILL.md` |
 | `obsidian` | wiki | none | wiki | `skills/wiki/obsidian/SKILL.md` |
@@ -218,7 +219,7 @@
 | debug | 7 |
 | design | 14 |
 | document | 9 |
-| engineering | 56 |
+| engineering | 57 |
 | env | 1 |
 | media | 16 |
 | medical | 4 |
