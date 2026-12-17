@@ -337,13 +337,17 @@ def tool_skill_route(args: dict):
     def _arg(name: str):
         return args[name] if name in args else None
 
-    # Resolve and validate the profile before any consumer-specific early
-    # return. Keep explicit values intact (including blank strings) so invalid
-    # inputs cannot silently fall through to the balanced default.
+    # JSON null is a supplied invalid profile, not omission. Validate before
+    # any consumer-specific short-circuit; absence still inherits ambient
+    # context or the balanced default through the shared resolver.
+    profile_arg = _arg("profile")
+    if "profile" in args:
+        routing_profiles.validate_supplied_profile(profile_arg)
+
     selection = routing_profiles.select_skills(
         reg,
         text,
-        profile=_arg("profile"),
+        profile=profile_arg,
         limit=limit,
         agent=_arg("agent"),
         model=_arg("model"),

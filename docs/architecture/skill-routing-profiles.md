@@ -60,7 +60,9 @@ case-insensitive and strip punctuation: `codex-cli` becomes `CODEXCLI`.
 
 Explicitly supplied invalid or blank `profile` values raise
 `ProfileConfigurationError` (a `ValueError`); omitting the profile is distinct
-from supplying an empty string. A present environment variable is validated
+from supplying an empty string. At the MCP JSON boundary, a supplied non-string
+value (including JSON `null`) is also rejected; omit the key to inherit ambient
+context or the default. A present environment variable is validated
 even when its value is blank, including `AWIKI_SKILL_PROFILE` and scoped
 `AWIKI_SKILL_PROFILE_*` keys. Invalid environment values fail closed to
 `native-minimal`, emit `INVALID_PROFILE_NATIVE_MINIMAL`, include a warning in

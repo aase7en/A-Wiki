@@ -103,8 +103,7 @@ def _specific_env(
 
 
 def _validate_profile(raw: object, source: str) -> str:
-    raw_text = "" if raw is None else str(raw)
-    profile = raw_text.strip().lower()
+    profile = raw.strip().lower() if isinstance(raw, str) else ""
     if profile not in PROFILES:
         # Never echo the supplied value: it may contain a private path, a
         # credential-shaped token, or control characters that expand in repr().
@@ -113,6 +112,16 @@ def _validate_profile(raw: object, source: str) -> str:
             f"valid: {', '.join(PROFILES)}"
         )
     return profile
+
+
+def validate_supplied_profile(value: object) -> str:
+    """Validate an explicitly supplied profile value; None is not omission.
+
+    JSON callers can distinguish an omitted property from an explicit ``null``
+    or other non-string value. This boundary helper preserves that distinction
+    without changing the Python API's ``None`` default for omitted profiles.
+    """
+    return _validate_profile(value, "explicit request")
 
 
 def resolve_profile(
@@ -374,6 +383,7 @@ __all__ = [
     "ProfilePolicy",
     "WARNING_MAX_CHARS",
     "resolve_profile",
+    "validate_supplied_profile",
     "resolve_profile_state",
     "select_skills",
 ]

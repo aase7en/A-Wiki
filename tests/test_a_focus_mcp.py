@@ -181,6 +181,21 @@ class TestSkillRoute:
         with pytest.raises(ValueError, match="unknown routing profile"):
             ns.tool_skill_route({"text": "", "profile": "made-up"})
 
+    @pytest.mark.parametrize("payload", [
+        {"text": "ช่วยแก้บั๊กหน่อย", "profile": None},
+        {"text": "", "profile": None},
+        {"text": "ช่วยแก้บั๊กหน่อย", "profile": None, "limit": 0},
+    ])
+    def test_supplied_null_profile_is_rejected_before_selection(self, payload):
+        with pytest.raises(ValueError, match="unknown routing profile"):
+            ns.tool_skill_route(payload)
+
+    @pytest.mark.parametrize("profile", [0, False, [], {}])
+    def test_supplied_non_string_profile_is_rejected(self, profile):
+        with pytest.raises(ValueError, match="unknown routing profile"):
+            ns.tool_skill_route({
+                "text": "ช่วยแก้บั๊กหน่อย", "profile": profile})
+
     def test_blank_ambient_profile_fails_closed(self, monkeypatch):
         monkeypatch.setenv("AWIKI_SKILL_PROFILE", "   ")
         assert ns.tool_skill_route({"text": "ช่วยแก้บั๊กหน่อย"}) == []
