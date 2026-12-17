@@ -80,3 +80,8 @@ GitHub P2 portability and discovery failure findings fixed with a dedicated
 exclusive SQLite transaction and cooldown on discovery failure. Regression
 previously made two discovery attempts, now one. 100 targeted tests passed.
 Final CI and exact-head review recorded on PR #111. No native Windows run.
+
+Core CI failed at cc4e168f. Local isolated reproduction: test_skill_tiers
+rejected manual invocation reserved for user-specific skills. Changed metadata
+to auto in both canonical locations; live calls still require explicit admission.
+Expanded skill and collaboration regression: 654 passed.

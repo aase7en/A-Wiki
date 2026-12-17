@@ -211,7 +211,7 @@
       "version": "0.1.0",
       "status": "canonical",
       "description": "Plan engineering delegation, parallel reviews, councils and swarm tasks. Run approved synthetic multi-model pilots.",
-      "invocation": "manual",
+      "invocation": "auto",
       "invocation_hint": "/multi-model-collaboration",
       "triggers": [
         "multi-model collaboration"

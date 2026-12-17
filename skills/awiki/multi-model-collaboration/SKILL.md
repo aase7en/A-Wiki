@@ -7,7 +7,7 @@ lifecycle_phase: review
 category: pipeline
 agents: [all]
 status: canonical
-invocation: manual
+invocation: auto
 ---
 
 # Multi-model collaboration
