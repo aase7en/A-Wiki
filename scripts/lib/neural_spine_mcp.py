@@ -325,24 +325,63 @@ def _focus_path() -> Path:
     return _FOCUS_DIR / f"a-focus-{sid}.json"
 
 
-def tool_skill_route(args: dict) -> list[dict]:
-    """Rank A-Suite skills against a free-text request."""
-    text = args.get("text") or args.get("prompt") or ""
-    if not text.strip():
-        return []
+def tool_skill_route(args: dict):
+    """Rank optional skills through the canonical router plus Issue #76 policy."""
+    text = str(args.get("text") or args.get("prompt") or "")
+    explain = bool(args.get("explain"))
     routing = _routing()
     reg = _registry()
+    from skills_registry import routing_profiles
     limit = int(args.get("limit", routing.DEFAULT_LIMIT))
+
+    def _arg(name: str):
+        return args[name] if name in args else None
+
+    # JSON null is a supplied invalid profile, not omission. Validate before
+    # any consumer-specific short-circuit; absence still inherits ambient
+    # context or the balanced default through the shared resolver.
+    profile_arg = _arg("profile")
+    if "profile" in args:
+        routing_profiles.validate_supplied_profile(profile_arg)
+
+    selection = routing_profiles.select_skills(
+        reg,
+        text,
+        profile=profile_arg,
+        limit=limit,
+        agent=_arg("agent"),
+        model=_arg("model"),
+        task=_arg("task"),
+        project=_arg("project"),
+    )
     out: list[dict] = []
-    for name, score in routing.route(reg, text, limit=limit):
+    for candidate in selection["candidates"]:
+        name = candidate["name"]
         skill = reg.get(name) or {}
         out.append({
             "skill": name,
-            "score": score,
+            "score": candidate["score"],
             "phase": skill.get("a_phase"),
-            "invocation_hint": skill.get("invocation_hint") or f"/{name}",
+            "invocation_hint": candidate["invocation_hint"],
             "description": skill.get("th_description") or skill.get("description", ""),
+            "profile": selection["profile"],
+            "reason": candidate["reason"],
+            "auto_load_candidate": candidate["auto_load_candidate"],
         })
+    if explain:
+        explanation = {
+            "source": selection["source"],
+            "profile": selection["profile"],
+            "profile_source": selection["profile_source"],
+            "decision": selection["decision"],
+            "full_skill_bodies_loaded": selection["full_skill_bodies_loaded"],
+            "candidates": out,
+            "skipped": selection["skipped"],
+            "hard_guard_boundary": selection["hard_guard_boundary"],
+        }
+        if "warning" in selection:
+            explanation["warning"] = selection["warning"]
+        return explanation
     return out
 
 
@@ -720,17 +759,31 @@ TOOLS: dict[str, dict[str, Any]] = {
     "skill_route": {
         "fn": tool_skill_route,
         "description": (
-            "Pick the right A-Wiki skill for a request. Matches the text against the "
-            "machine-readable `triggers` in skills-registry.json (Thai substring + "
-            "ASCII prefix-boundary) and returns ranked candidates with their "
-            "invocation hint. Empty list means nothing matched — fall back to "
-            "/A-Think rather than guessing. Read-only."
+            "Pick the right A-Wiki skill for a request under routing profiles. "
+            "Matches the text against the canonical skills-registry.json matcher "
+            "and returns bounded candidates with their invocation hint. Pass "
+            "`explain: true` for the profile decision, skip reasons, and guard "
+            "boundary. Empty list means no optional skill matched — fall back to "
+            "native reasoning rather than guessing. Read-only."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "text": {"type": "string", "description": "the user's request, verbatim"},
                 "limit": {"type": "integer", "default": 3},
+                "profile": {"type": "string", "enum": ["native-minimal", "balanced-on-demand", "guided-when-proven", "manual-specialist"]},
+                "agent": {"type": "string"},
+                "model": {"type": "string"},
+                "task": {"type": "string"},
+                "project": {"type": "string"},
+                "explain": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": (
+                        "Return the profile decision, skip reasons, and candidates "
+                        "instead of a bare list."
+                    ),
+                },
             },
             "required": ["text"],
         },

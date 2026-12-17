@@ -95,25 +95,27 @@ def main() -> int:
     # Import after the cheap exits: the registry is 810 KB but loads in ~6 ms,
     # so no cached index is needed to stay inside the 5s hook budget.
     try:
-        from skills_registry import Registry, routing
+        from skills_registry import Registry, routing_profiles
         reg = Registry.load(REPO_ROOT / "skills-registry.json")
-        hits = routing.route(reg, prompt)
+        # Preserve the hook's detected Claude identity while honoring
+        # explicit ambient agent context; profile precedence stays in the
+        # shared resolver.
+        agent = (os.environ.get("AWIKI_AGENT") or "").strip() or "claude"
+        selection = routing_profiles.select_skills(reg, prompt, agent=agent)
+        hits = selection["candidates"]
     except Exception:
         return 0        # a routing failure must never disturb the prompt
 
     if not hits:
-        return 0        # nothing matched — stay silent, do NOT guess
+        return 0        # profile disabled/no match — stay silent, do NOT guess
 
     state = _state_path(str(data.get("session_id", "")))
-    top = hits[0][0]
+    top = hits[0]["name"]
     if _last_suggested(state) == top:
         return 0        # already suggested this one; don't nag
     _remember(state, top)
 
-    parts = []
-    for name, _score in hits:
-        skill = reg.get(name) or {}
-        parts.append(skill.get("invocation_hint") or f"/{name}")
+    parts = [candidate["invocation_hint"] for candidate in hits]
 
     primary, *rest = parts
     line = f"🎯 น่าจะใช้ `{primary}`"

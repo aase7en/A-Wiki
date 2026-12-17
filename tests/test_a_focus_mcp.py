@@ -5,6 +5,7 @@ Code, but any MCP-aware agent (Codex, ZCode, Gemini, Claude) can call these.
 """
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -15,6 +16,15 @@ sys.path.insert(0, str(REPO_ROOT / "scripts"))
 sys.path.insert(0, str(REPO_ROOT / "scripts" / "lib"))
 
 import neural_spine_mcp as ns  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def isolated_profile_env(monkeypatch):
+    for key in list(os.environ):
+        if key.startswith("AWIKI_SKILL_PROFILE") or key in {
+            "AWIKI_PROJECT", "AWIKI_TASK", "AWIKI_MODEL", "AWIKI_AGENT",
+        }:
+            monkeypatch.delenv(key, raising=False)
 
 
 @pytest.fixture(autouse=True)
@@ -123,8 +133,115 @@ class TestSkillRoute:
         hits = ns.tool_skill_route({"text": "error crash design architecture", "limit": 1})
         assert len(hits) <= 1
 
+    def test_native_minimal_returns_no_optional_candidates(self):
+        assert ns.tool_skill_route({
+            "text": "ช่วยแก้บั๊กหน่อย", "profile": "native-minimal"}) == []
+
+    def test_guided_profile_retains_description_and_spine_fallbacks(self):
+        hits = ns.tool_skill_route({
+            "text": "organize the entire image archive",
+            "profile": "guided-when-proven",
+        })
+        assert hits and hits[0]["skill"] == "a-flow"
+        assert hits[0]["reason"] == "SPINE_FALLBACK"
+        assert hits[0]["auto_load_candidate"] is False
     def test_missing_text_returns_empty_rather_than_raising(self):
         assert ns.tool_skill_route({}) == []
+
+    def test_uses_ambient_project_profile_when_context_omitted(self, monkeypatch):
+        monkeypatch.setenv("AWIKI_PROJECT", "AWIKI")
+        monkeypatch.setenv(
+            "AWIKI_SKILL_PROFILE_PROJECT_AWIKI", "native-minimal")
+        assert ns.tool_skill_route({"text": "ช่วยแก้บั๊กหน่อย"}) == []
+        explained = ns.tool_skill_route({
+            "text": "ช่วยแก้บั๊กหน่อย", "explain": True})
+        assert explained["profile"] == "native-minimal"
+        assert explained["profile_source"] == "project"
+
+    def test_explicit_profile_overrides_ambient_context(self, monkeypatch):
+        monkeypatch.setenv("AWIKI_PROJECT", "AWIKI")
+        monkeypatch.setenv(
+            "AWIKI_SKILL_PROFILE_PROJECT_AWIKI", "native-minimal")
+        out = ns.tool_skill_route({
+            "text": "ช่วยแก้บั๊กหน่อย",
+            "profile": "balanced-on-demand",
+            "explain": True,
+        })
+        assert out["profile"] == "balanced-on-demand"
+        assert out["profile_source"] == "explicit"
+        assert out["candidates"]
+
+    @pytest.mark.parametrize("profile", ["", "   "])
+    def test_blank_explicit_profile_is_rejected(self, profile):
+        with pytest.raises(ValueError, match="unknown routing profile"):
+            ns.tool_skill_route({
+                "text": "ช่วยแก้บั๊กหน่อย", "profile": profile})
+
+    def test_invalid_profile_is_validated_before_empty_text_return(self):
+        with pytest.raises(ValueError, match="unknown routing profile"):
+            ns.tool_skill_route({"text": "", "profile": "made-up"})
+
+    @pytest.mark.parametrize("payload", [
+        {"text": "ช่วยแก้บั๊กหน่อย", "profile": None},
+        {"text": "", "profile": None},
+        {"text": "ช่วยแก้บั๊กหน่อย", "profile": None, "limit": 0},
+    ])
+    def test_supplied_null_profile_is_rejected_before_selection(self, payload):
+        with pytest.raises(ValueError, match="unknown routing profile"):
+            ns.tool_skill_route(payload)
+
+    @pytest.mark.parametrize("profile", [0, False, [], {}])
+    def test_supplied_non_string_profile_is_rejected(self, profile):
+        with pytest.raises(ValueError, match="unknown routing profile"):
+            ns.tool_skill_route({
+                "text": "ช่วยแก้บั๊กหน่อย", "profile": profile})
+
+    def test_blank_ambient_profile_fails_closed(self, monkeypatch):
+        monkeypatch.setenv("AWIKI_SKILL_PROFILE", "   ")
+        assert ns.tool_skill_route({"text": "ช่วยแก้บั๊กหน่อย"}) == []
+        explained = ns.tool_skill_route({
+            "text": "ช่วยแก้บั๊กหน่อย", "explain": True})
+        assert explained["profile"] == "native-minimal"
+        assert explained["decision"] == "INVALID_PROFILE_NATIVE_MINIMAL"
+        assert "unknown routing profile" in explained["warning"]
+
+    def test_explain_mode_reports_no_match_decision_and_guard_boundary(self):
+        out = ns.tool_skill_route({
+            "text": "hello",
+            "profile": "balanced-on-demand",
+            "explain": True,
+        })
+        assert out["profile"] == "balanced-on-demand"
+        assert out["decision"] == "NO_MATCH"
+        assert out["candidates"] == []
+        assert out["hard_guard_boundary"].startswith("HOOKS_OUTSIDE_PROFILE")
+
+    def test_explain_mode_surfaces_native_minimal_disabled_decision(self):
+        out = ns.tool_skill_route({
+            "text": "ช่วยแก้บั๊กหน่อย",
+            "profile": "native-minimal",
+            "explain": True,
+        })
+        assert out["profile"] == "native-minimal"
+        assert out["decision"] == "OPTIONAL_SKILLS_DISABLED"
+        assert out["candidates"] == []
+
+    def test_explain_mode_keeps_bounded_skip_reasons(self):
+        out = ns.tool_skill_route({
+            "text": "create Thai invoice",
+            "profile": "balanced-on-demand",
+            "explain": True,
+        })
+        assert out["decision"] in (
+            "NO_MATCH", "SUGGEST_ONLY", "AUTO_LOAD_CANDIDATE")
+        assert "MANUAL_PROFILE_REQUIRED" in {
+            item["reason"] for item in out["skipped"]}
+
+    def test_explain_mode_empty_text_still_returns_profile_decision(self):
+        out = ns.tool_skill_route({
+            "text": "", "profile": "native-minimal", "explain": True})
+        assert out["profile"] == "native-minimal"
+        assert out["decision"] == "NO_MATCH"
 
 
 class TestToolsRegistration:
@@ -166,3 +283,9 @@ class TestToolsRegistration:
                 f"{name} did not reach the MCP server's TOOLS — the neural-spine "
                 f"merge in mcp-wiki-server.py probably swallowed an exception"
             )
+
+
+    def test_skill_route_schema_exposes_explain_and_profile(self):
+        props = ns.TOOLS["skill_route"]["inputSchema"]["properties"]
+        assert props["explain"]["type"] == "boolean"
+        assert "profile" in props

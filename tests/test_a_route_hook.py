@@ -25,6 +25,11 @@ def run(prompt: str, session: str = "routetest", env_extra=None, state_dir: Path
     env = dict(os.environ)
     env.pop("HOOK_SKIP", None)
     env.pop("AWIKI_A_ROUTE", None)
+    for key in list(env):
+        if key.startswith("AWIKI_SKILL_PROFILE") or key in {
+            "AWIKI_PROJECT", "AWIKI_TASK", "AWIKI_MODEL", "AWIKI_AGENT",
+        }:
+            env.pop(key, None)
     if state_dir is not None:
         env["AWIKI_ROUTE_STATE_DIR"] = str(state_dir)
     env.update(env_extra or {})
@@ -107,6 +112,73 @@ class TestFailOpen:
         assert r.returncode == 0
         assert r.stdout.strip() == ""
 
+    def test_native_minimal_profile_silences_optional_suggestions(self, tmp_path):
+        r = run(
+            "ช่วยแก้บั๊ก dashboard หน่อย",
+            env_extra={"AWIKI_SKILL_PROFILE": "native-minimal"},
+            state_dir=tmp_path,
+        )
+        assert r.returncode == 0
+        assert r.stdout.strip() == ""
+
+    def test_balanced_profile_does_not_force_the_generic_spine(self, tmp_path):
+        r = run("จัดระเบียบคลังภาพถ่ายทั้งหมดของบริษัท", state_dir=tmp_path)
+        assert r.returncode == 0
+        assert r.stdout.strip() == ""
+
+    def test_ambient_project_override_silences_suggestions(self, tmp_path):
+        r = run(
+            "ช่วยแก้บั๊ก dashboard หน่อย",
+            env_extra={
+                "AWIKI_PROJECT": "AWIKI",
+                "AWIKI_SKILL_PROFILE_PROJECT_AWIKI": "native-minimal",
+            },
+            state_dir=tmp_path,
+        )
+        assert r.returncode == 0
+        assert r.stdout.strip() == ""
+
+    def test_ambient_agent_override_uses_shared_resolver(self, tmp_path):
+        r = run(
+            "ช่วยแก้บั๊ก dashboard หน่อย",
+            env_extra={
+                "AWIKI_AGENT": "codex",
+                "AWIKI_SKILL_PROFILE_AGENT_CODEX": "native-minimal",
+            },
+            state_dir=tmp_path,
+        )
+        assert r.returncode == 0
+        assert r.stdout.strip() == ""
+
+    def test_claude_agent_override_remains_supported(self, tmp_path):
+        r = run(
+            "ช่วยแก้บั๊ก dashboard หน่อย",
+            env_extra={
+                "AWIKI_SKILL_PROFILE_AGENT_CLAUDE": "native-minimal",
+            },
+            state_dir=tmp_path,
+        )
+        assert r.returncode == 0
+        assert r.stdout.strip() == ""
+
+    def test_blank_global_profile_env_fails_closed_silently(self, tmp_path):
+        r = run(
+            "ช่วยแก้บั๊ก dashboard หน่อย",
+            env_extra={"AWIKI_SKILL_PROFILE": "   "},
+            state_dir=tmp_path,
+        )
+        assert r.returncode == 0
+        assert r.stdout.strip() == ""
+
+    def test_guided_profile_can_still_suggest_the_generic_spine(self, tmp_path):
+        r = run(
+            "จัดระเบียบคลังภาพถ่ายทั้งหมดของบริษัท",
+            env_extra={"AWIKI_SKILL_PROFILE": "guided-when-proven"},
+            state_dir=tmp_path,
+        )
+        assert r.returncode == 0
+        assert "A-Flow" in r.stdout
+
     def test_thai_output_survives_cp874_console(self, tmp_path):
         r = run("ช่วยแก้บั๊กหน่อย", env_extra={"PYTHONIOENCODING": "cp874"}, state_dir=tmp_path)
         assert r.returncode == 0
@@ -129,6 +201,7 @@ class TestFailOpen:
         env = dict(os.environ)
         env.pop("HOOK_SKIP", None)
         env.pop("AWIKI_A_ROUTE", None)
+        env.pop("AWIKI_SKILL_PROFILE", None)
         env.pop("PYTHONIOENCODING", None)      # do not let the shim hide the bug
         env["AWIKI_ROUTE_STATE_DIR"] = str(tmp_path)
         r = subprocess.run([sys.executable, str(HOOK)], input=payload,

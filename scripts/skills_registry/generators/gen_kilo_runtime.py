@@ -222,12 +222,25 @@ def _locate_paths_inside_object(raw: bytes, colon: int) -> tuple[int, int]:
         f"{filename}: skills object has no paths key — refusing blind rewrite")
 
 
-def _render_paths_array(paths: list[str]) -> bytes:
-    inner = ",\n".join(json.dumps(p) for p in paths)
-    indented = "\n".join(
+def _dominant_eol(raw: bytes) -> bytes:
+    """Return the file's dominant line ending without rewriting outer bytes.
+
+    A Windows checkout can carry a fully CRLF operator config while the same
+    tracked file is LF in Linux CI. The generated array must match the checkout
+    it is replacing, otherwise ``--check`` reports platform-induced drift.
+    """
+    crlf = raw.count(b"\r\n")
+    lf = raw.count(b"\n") - crlf
+    return b"\r\n" if crlf >= lf and crlf > 0 else b"\n"
+
+
+def _render_paths_array(paths: list[str], eol: bytes = b"\n") -> bytes:
+    newline = eol.decode("ascii")
+    inner = ("," + newline).join(json.dumps(p) for p in paths)
+    indented = newline.join(
         ("      " + line if line else line) for line in inner.splitlines()
     )
-    return f'[\n{indented}\n    ]'.encode("utf-8")
+    return f'[{newline}{indented}{newline}    ]'.encode("utf-8")
 
 
 def render(registry: Registry) -> bytes:
@@ -241,7 +254,8 @@ def render(registry: Registry) -> bytes:
             "checkout; refusing to invent one from scratch")
     raw = runtime_path.read_bytes()
     start, end = _locate_top_level_paths_span(raw)
-    out = raw[:start] + _render_paths_array(_category_dirs(registry)) + raw[end:]
+    out = raw[:start] + _render_paths_array(
+        _category_dirs(registry), _dominant_eol(raw)) + raw[end:]
     # sanity: the result must parse and carry exactly the derived paths at
     # the TOP LEVEL.
     parsed = json.loads(out.decode("utf-8"))
