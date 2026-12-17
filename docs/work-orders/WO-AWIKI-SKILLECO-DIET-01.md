@@ -57,6 +57,8 @@ than duplicating match logic. Measure the policy before claiming token savings.
 - `tests/test_a_focus_mcp.py`
 - `tests/test_neural_spine_mcp.py`
 - `tests/test_user_journey_e2e.py`
+- `scripts/skills_registry/generators/gen_kilo_runtime.py`
+- `tests/test_kilo_surface.py`
 - this Work Order and the one `COLLAB.md` claim row
 
 ## Forbidden
@@ -85,7 +87,7 @@ git diff --check
 - Local checkout: `D:\GitHub\A-Wiki`, clean `main@7fd0297d`, exactly equal to
   freshly fetched `origin/main`.
 - Isolated owner worktree:
-  `C:\Users\aase7en\.codex\worktrees\A-Wiki\skill-diet-01`.
+  `C:\Users\<USER>\.codex\worktrees\A-Wiki\skill-diet-01`.
 - GitHub authority read live: Issue #76 open; PR #110 open/clean; PR #111
   open/blocked with unrelated Core failure; Issue #102 claim-publication active.
 - Registry: 250 entries, 203 canonical (191 auto, 12 manual), 47 deprecated.
@@ -122,3 +124,11 @@ git diff --check
   registry were not modified.
 - Next safe action: run canonical surface validators and the broader related
   regression matrix against exact candidate `e7d25531`.
+### 2026-12-17 — Windows CRLF parity amendment
+
+- Canonical `--check` exposed pre-existing CRLF/LF drift in `.kilo/kilo.jsonc`
+  on this Windows checkout; registry and generated JSON paths are otherwise equal.
+- Scope expanded only to the existing pure Kilo runtime renderer and its test.
+- Claim scope was published before the source/test change.
+- Next safe action: add the failing full-CRLF render regression, then make the
+  renderer preserve the source file's dominant line ending.
