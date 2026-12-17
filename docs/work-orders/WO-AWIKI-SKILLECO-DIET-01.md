@@ -282,3 +282,77 @@ git diff --check
   bare/explain contracts, empty text, and cards modes (`EDGE_CASES_OK`).
 - Next safe action: push this checkpoint and run hosted exact-head CI; merge only
   after required checks pass, then perform post-merge runtime verification.
+
+
+### 2026-12-17 — independent-review gaps closed
+
+- Source candidate: `901a3964897daacf8d27b11f72b31cb068b70448`
+  (`fix(skilleco): close profile precedence and fail-closed review gaps`); this
+  checkpoint commit adds only this Work Order evidence.
+- Independent exact-SHA review of `c01c1dcdb9d7641f6f09e341a437ab464eaf1e14`
+  returned `CHANGES_REQUIRED`. All five findings now have RED→GREEN coverage:
+  1. P1 — scoped profile overrides ignored by CLI/MCP. RED reproduction with
+     `AWIKI_PROJECT=AWIKI` and
+     `AWIKI_SKILL_PROFILE_PROJECT_AWIKI=native-minimal` returned the balanced
+     default and an auto-load candidate. GREEN: the shared resolver inherits
+     ambient project/task/model/agent context when the matching argument is
+     omitted, explicit dimensions still take precedence, and the hook preserves
+     Claude identity while honoring an ambient agent override. Covered by
+     `test_ambient_context_applies_when_dimension_arguments_are_omitted`,
+     `test_cli_honors_ambient_project_profile`,
+     `test_cli_explicit_profile_overrides_ambient_context`, `test_uses_ambient_project_profile_when_context_omitted`,
+     `test_explicit_profile_overrides_ambient_context`,
+     `test_ambient_project_override_silences_suggestions`, and agent-override hook
+     tests. Direct CLI smoke returned `profile_source=project`,
+     `profile=native-minimal`, and no cards.
+  2. P1 — blank explicit/environment profiles failed open. RED: explicit
+     `profile=""` fell through to balanced, blank `AWIKI_SKILL_PROFILE`
+     silently defaulted, and MCP rejected blank/invalid profiles only after its
+     empty-text early return. GREEN: omitted and supplied values are distinct;
+     blank explicit values raise `ProfileConfigurationError`, present blank
+     environment values fail closed to `native-minimal`, and MCP validates the
+     profile before any consumer short-circuit. Covered by
+     `test_blank_explicit_profile_is_invalid_not_omitted`,
+     `test_present_blank_environment_profile_fails_closed`,
+     `test_blank_explicit_profile_is_rejected`,
+     `test_invalid_profile_is_validated_before_empty_text_return`, and
+     `test_blank_ambient_profile_fails_closed`.
+  3. P2 — catalog mode violated `LIMIT_ZERO` precedence. RED:
+     `skill-cards.py --profile native-minimal --limit 0 --json` returned
+     `OPTIONAL_SKILLS_DISABLED`. GREEN: catalog mode checks the zero cap before
+     profile disablement and returns `policy_decision=LIMIT_ZERO`. Covered by
+     `test_catalog_limit_zero_precedes_native_minimal` and direct CLI smoke.
+  4. P2 — invalid-profile warnings leaked raw values and exceeded the declared
+     bound. RED: a synthetic private-path marker appeared in the warning and 64
+     control characters produced a 381-character warning. GREEN: errors and
+     warnings omit supplied values and warnings are bounded after formatting to
+     `WARNING_MAX_CHARS=240`. Covered by
+     `test_invalid_explicit_profile_error_omits_raw_value`,
+     `test_invalid_environment_warning_omits_raw_value_and_is_bounded`, and
+     `test_invalid_environment_warning_is_truncated_after_formatting`.
+  5. P3 — hard-guard regression test was tautological. GREEN: replaced the
+     constant-only assertion with a real subprocess regression that runs
+     `scripts/hooks/check_agent_claim.py` under `native-minimal` and verifies
+     exit code 2 with `CLAIM COLLISION` (`test_native_minimal_does_not_disable_real_claim_hook`).
+- Exact candidate verification:
+  - focused profiles/cards/MCP/hook suite: 147 passed.
+  - 8-file related matrix (profiles, benchmark, cards, Claude route hook, MCP
+    `skill_route`, neural-spine MCP, user-journey E2E, Kilo surface): 231
+    passed, 1 skipped in 172.07s.
+  - `python scripts/skill-diet-benchmark.py --json`: PASS; 14 matched cases;
+    provider/model `NOT_INVOKED`; provider tokens/billing `UNAVAILABLE`; model
+    quality `NOT_MEASURED`; local latency `MEASURED`; `native-minimal`
+    0 candidates / 28 aggregate bytes / 0 auto-load / 14 disabled;
+    `balanced-on-demand` 8 / 1,625 / 6 auto-load / 7 no-match;
+    `guided-when-proven` 12 / 2,357 / 6 auto-load / 3 no-match.
+  - `python scripts/regen-skill-surfaces.py --validate`: PASS.
+  - `python scripts/regen-skill-surfaces.py --check`: PASS (14 surfaces match).
+  - `python scripts/verify-skill-surfaces.py --json`: PASS (250 total / 203
+    canonical / 47 deprecated / 23 triggered).
+  - `python scripts/check-privacy.py`: PASS.
+  - `python -m py_compile` on all 4 modified scripts: PASS.
+  - `git diff --check`: PASS.
+- Status remains `CLAIMED / PHASE_E_VERIFICATION`; merge and post-merge
+  verification have not occurred.
+- Next safe action: push this candidate, update PR #112 with the exact SHAs and
+  evidence, then wait for hosted CI and fresh-context review on the new head.
