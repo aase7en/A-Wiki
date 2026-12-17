@@ -90,20 +90,20 @@ def build_cards(
                 "skipped": [],
                 "warning": warning,
             }
+        if capped == 0:
+            return {
+                **base,
+                "decision": "DISCOVER_ONLY",
+                "policy_decision": "LIMIT_ZERO",
+                "cards": [],
+                "skipped": [],
+            }
         policy = routing_profiles.PROFILES[resolved]
         if policy.max_candidates == 0:
             return {
                 **base,
                 "decision": "OPTIONAL_SKILLS_DISABLED",
                 "policy_decision": "OPTIONAL_SKILLS_DISABLED",
-                "cards": [],
-                "skipped": [],
-            }
-        if capped == 0:
-            return {
-                **base,
-                "decision": "DISCOVER_ONLY",
-                "policy_decision": "LIMIT_ZERO",
                 "cards": [],
                 "skipped": [],
             }

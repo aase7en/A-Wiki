@@ -329,21 +329,26 @@ def tool_skill_route(args: dict):
     """Rank optional skills through the canonical router plus Issue #76 policy."""
     text = str(args.get("text") or args.get("prompt") or "")
     explain = bool(args.get("explain"))
-    if not text.strip() and not explain:
-        return []
     routing = _routing()
     reg = _registry()
     from skills_registry import routing_profiles
     limit = int(args.get("limit", routing.DEFAULT_LIMIT))
+
+    def _arg(name: str):
+        return args[name] if name in args else None
+
+    # Resolve and validate the profile before any consumer-specific early
+    # return. Keep explicit values intact (including blank strings) so invalid
+    # inputs cannot silently fall through to the balanced default.
     selection = routing_profiles.select_skills(
         reg,
         text,
-        profile=args.get("profile") or None,
+        profile=_arg("profile"),
         limit=limit,
-        agent=args.get("agent") or None,
-        model=args.get("model") or None,
-        task=args.get("task") or None,
-        project=args.get("project") or None,
+        agent=_arg("agent"),
+        model=_arg("model"),
+        task=_arg("task"),
+        project=_arg("project"),
     )
     out: list[dict] = []
     for candidate in selection["candidates"]:

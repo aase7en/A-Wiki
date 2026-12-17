@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -180,6 +181,84 @@ def test_catalog_mode_reports_profile_source(registry):
         env={"AWIKI_SKILL_PROFILE": "guided-when-proven"})
     assert out["profile"] == "guided-when-proven"
     assert out["profile_source"] == "environment"
+
+
+def test_catalog_limit_zero_precedes_native_minimal(registry):
+    out = build_cards(
+        registry, query=None, profile="native-minimal", limit=0)
+    assert out["cards"] == []
+    assert out["decision"] == "DISCOVER_ONLY"
+    assert out["policy_decision"] == "LIMIT_ZERO"
+
+
+def _cli_env(env_extra=None):
+    env = dict(os.environ)
+    for key in list(env):
+        if key.startswith("AWIKI_SKILL_PROFILE") or key in {
+            "AWIKI_PROJECT", "AWIKI_TASK", "AWIKI_MODEL", "AWIKI_AGENT",
+        }:
+            env.pop(key, None)
+    env.update(env_extra or {})
+    return env
+
+
+def test_cli_honors_ambient_project_profile():
+    env = _cli_env({
+        "AWIKI_PROJECT": "AWIKI",
+        "AWIKI_SKILL_PROFILE_PROJECT_AWIKI": "native-minimal",
+    })
+    cmd = [
+        sys.executable, str(ROOT / "scripts" / "skill-cards.py"),
+        "--query", "find the root cause of this crash", "--json",
+    ]
+    proc = subprocess.run(
+        cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+        env=env, timeout=20,
+    )
+    assert proc.returncode == 0, proc.stderr
+    data = json.loads(proc.stdout)
+    assert data["profile"] == "native-minimal"
+    assert data["profile_source"] == "project"
+    assert data["cards"] == []
+
+
+def test_cli_explicit_profile_overrides_ambient_context():
+    env = _cli_env({
+        "AWIKI_PROJECT": "AWIKI",
+        "AWIKI_SKILL_PROFILE_PROJECT_AWIKI": "native-minimal",
+    })
+    cmd = [
+        sys.executable, str(ROOT / "scripts" / "skill-cards.py"),
+        "--query", "find the root cause of this crash",
+        "--profile", "balanced-on-demand", "--json",
+    ]
+    proc = subprocess.run(
+        cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+        env=env, timeout=20,
+    )
+    assert proc.returncode == 0, proc.stderr
+    data = json.loads(proc.stdout)
+    assert data["profile"] == "balanced-on-demand"
+    assert data["profile_source"] == "explicit"
+    assert data["cards"]
+
+
+def test_cli_blank_environment_profile_fails_closed():
+    env = _cli_env({"AWIKI_SKILL_PROFILE": "   "})
+    cmd = [
+        sys.executable, str(ROOT / "scripts" / "skill-cards.py"),
+        "--query", "find the root cause of this crash", "--json",
+    ]
+    proc = subprocess.run(
+        cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+        env=env, timeout=20,
+    )
+    assert proc.returncode == 0, proc.stderr
+    data = json.loads(proc.stdout)
+    assert data["profile"] == "native-minimal"
+    assert data["profile_source"] == "invalid"
+    assert data["cards"] == []
+    assert "warning" in data
 
 
 def test_query_limit_zero_returns_no_cards(registry):

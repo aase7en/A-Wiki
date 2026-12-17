@@ -97,14 +97,11 @@ def main() -> int:
     try:
         from skills_registry import Registry, routing_profiles
         reg = Registry.load(REPO_ROOT / "skills-registry.json")
-        selection = routing_profiles.select_skills(
-            reg,
-            prompt,
-            agent="claude",
-            model=os.environ.get("AWIKI_MODEL"),
-            task=os.environ.get("AWIKI_TASK"),
-            project=os.environ.get("AWIKI_PROJECT"),
-        )
+        # Preserve the hook's detected Claude identity while honoring
+        # explicit ambient agent context; profile precedence stays in the
+        # shared resolver.
+        agent = (os.environ.get("AWIKI_AGENT") or "").strip() or "claude"
+        selection = routing_profiles.select_skills(reg, prompt, agent=agent)
         hits = selection["candidates"]
     except Exception:
         return 0        # a routing failure must never disturb the prompt

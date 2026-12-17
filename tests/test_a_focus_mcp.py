@@ -5,6 +5,7 @@ Code, but any MCP-aware agent (Codex, ZCode, Gemini, Claude) can call these.
 """
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -15,6 +16,15 @@ sys.path.insert(0, str(REPO_ROOT / "scripts"))
 sys.path.insert(0, str(REPO_ROOT / "scripts" / "lib"))
 
 import neural_spine_mcp as ns  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def isolated_profile_env(monkeypatch):
+    for key in list(os.environ):
+        if key.startswith("AWIKI_SKILL_PROFILE") or key in {
+            "AWIKI_PROJECT", "AWIKI_TASK", "AWIKI_MODEL", "AWIKI_AGENT",
+        }:
+            monkeypatch.delenv(key, raising=False)
 
 
 @pytest.fixture(autouse=True)
@@ -138,6 +148,47 @@ class TestSkillRoute:
     def test_missing_text_returns_empty_rather_than_raising(self):
         assert ns.tool_skill_route({}) == []
 
+    def test_uses_ambient_project_profile_when_context_omitted(self, monkeypatch):
+        monkeypatch.setenv("AWIKI_PROJECT", "AWIKI")
+        monkeypatch.setenv(
+            "AWIKI_SKILL_PROFILE_PROJECT_AWIKI", "native-minimal")
+        assert ns.tool_skill_route({"text": "ช่วยแก้บั๊กหน่อย"}) == []
+        explained = ns.tool_skill_route({
+            "text": "ช่วยแก้บั๊กหน่อย", "explain": True})
+        assert explained["profile"] == "native-minimal"
+        assert explained["profile_source"] == "project"
+
+    def test_explicit_profile_overrides_ambient_context(self, monkeypatch):
+        monkeypatch.setenv("AWIKI_PROJECT", "AWIKI")
+        monkeypatch.setenv(
+            "AWIKI_SKILL_PROFILE_PROJECT_AWIKI", "native-minimal")
+        out = ns.tool_skill_route({
+            "text": "ช่วยแก้บั๊กหน่อย",
+            "profile": "balanced-on-demand",
+            "explain": True,
+        })
+        assert out["profile"] == "balanced-on-demand"
+        assert out["profile_source"] == "explicit"
+        assert out["candidates"]
+
+    @pytest.mark.parametrize("profile", ["", "   "])
+    def test_blank_explicit_profile_is_rejected(self, profile):
+        with pytest.raises(ValueError, match="unknown routing profile"):
+            ns.tool_skill_route({
+                "text": "ช่วยแก้บั๊กหน่อย", "profile": profile})
+
+    def test_invalid_profile_is_validated_before_empty_text_return(self):
+        with pytest.raises(ValueError, match="unknown routing profile"):
+            ns.tool_skill_route({"text": "", "profile": "made-up"})
+
+    def test_blank_ambient_profile_fails_closed(self, monkeypatch):
+        monkeypatch.setenv("AWIKI_SKILL_PROFILE", "   ")
+        assert ns.tool_skill_route({"text": "ช่วยแก้บั๊กหน่อย"}) == []
+        explained = ns.tool_skill_route({
+            "text": "ช่วยแก้บั๊กหน่อย", "explain": True})
+        assert explained["profile"] == "native-minimal"
+        assert explained["decision"] == "INVALID_PROFILE_NATIVE_MINIMAL"
+        assert "unknown routing profile" in explained["warning"]
 
     def test_explain_mode_reports_no_match_decision_and_guard_boundary(self):
         out = ns.tool_skill_route({

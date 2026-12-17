@@ -1,9 +1,17 @@
 """RED-first contract for Issue #76 model-native skill routing profiles."""
 from __future__ import annotations
 
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _registry():
@@ -115,6 +123,63 @@ def test_precedence_is_explicit_env_project_task_model_agent_default():
     ) == "guided-when-proven"
 
 
+def test_ambient_context_applies_when_dimension_arguments_are_omitted():
+    from skills_registry import routing_profiles as rp
+
+    env = {
+        "AWIKI_PROJECT": "AWIKI",
+        "AWIKI_SKILL_PROFILE_PROJECT_AWIKI": "native-minimal",
+        "AWIKI_TASK": "planning",
+        "AWIKI_SKILL_PROFILE_TASK_PLANNING": "guided-when-proven",
+        "AWIKI_MODEL": "strong",
+        "AWIKI_SKILL_PROFILE_MODEL_STRONG": "manual-specialist",
+        "AWIKI_AGENT": "codex",
+        "AWIKI_SKILL_PROFILE_AGENT_CODEX": "balanced-on-demand",
+    }
+    assert rp.resolve_profile(env=env) == "native-minimal"
+    assert rp.resolve_profile(project="other", env=env) == "guided-when-proven"
+    assert rp.resolve_profile(
+        project="other",
+        env={**env, "AWIKI_SKILL_PROFILE_PROJECT_OTHER": "manual-specialist"},
+    ) == "manual-specialist"
+    assert rp.resolve_profile(
+        env={"AWIKI_MODEL": "strong",
+             "AWIKI_SKILL_PROFILE_MODEL_STRONG": "guided-when-proven"}
+    ) == "guided-when-proven"
+    assert rp.resolve_profile(
+        env={"AWIKI_AGENT": "codex",
+             "AWIKI_SKILL_PROFILE_AGENT_CODEX": "manual-specialist"}
+    ) == "manual-specialist"
+
+
+@pytest.mark.parametrize("value", ["", "   "])
+def test_blank_explicit_profile_is_invalid_not_omitted(value):
+    from skills_registry import routing_profiles as rp
+
+    with pytest.raises(rp.ProfileConfigurationError, match="unknown routing profile"):
+        rp.resolve_profile(explicit=value, env={})
+    with pytest.raises(rp.ProfileConfigurationError, match="unknown routing profile"):
+        rp.select_skills(_registry(), "debug this bug", profile=value, env={})
+
+
+@pytest.mark.parametrize("env", [
+    {"AWIKI_SKILL_PROFILE": ""},
+    {"AWIKI_SKILL_PROFILE": "   "},
+    {"AWIKI_PROJECT": "AWIKI", "AWIKI_SKILL_PROFILE_PROJECT_AWIKI": ""},
+    {"AWIKI_PROJECT": "AWIKI", "AWIKI_SKILL_PROFILE_PROJECT_AWIKI": "   "},
+])
+def test_present_blank_environment_profile_fails_closed(env):
+    from skills_registry import routing_profiles as rp
+
+    resolved, source, warning = rp.resolve_profile_state(profile=None, env=env)
+    assert (resolved, source) == ("native-minimal", "invalid")
+    assert warning and "unknown routing profile" in warning
+
+    out = rp.select_skills(_registry(), "debug this bug", profile=None, env=env)
+    assert out["decision"] == "INVALID_PROFILE_NATIVE_MINIMAL"
+    assert out["candidates"] == []
+
+
 def test_resolve_profile_fails_closed_for_invalid_environment():
     from skills_registry import routing_profiles as rp
 
@@ -179,6 +244,48 @@ def test_hard_hooks_are_not_controlled_by_optional_profiles():
     assert "disable" in rp.HARD_GUARD_BOUNDARY
 
 
+def test_native_minimal_does_not_disable_real_claim_hook(tmp_path):
+    sys.path.insert(0, str(REPO_ROOT / "scripts" / "lib"))
+    import agent_claims as ac
+
+    store = tmp_path / "agent-claims.json"
+    ac.acquire_or_refresh(
+        agent="zcode",
+        scope=["skills/awiki/**"],
+        goal="deterministic guard regression",
+        task_id="GUARD-NATIVE-MINIMAL",
+        generation=1,
+        phase="implement",
+        store=store,
+    )
+
+    hook = REPO_ROOT / "scripts" / "hooks" / "check_agent_claim.py"
+    env = dict(os.environ)
+    for key in (
+        "HOOK_SKIP", "AWIKI_CLAIM_GATE", "AWIKI_DURABLE_CLAIMS_FILE",
+        "ZCODE_SESSION_ID", "CLAUDE_SESSION_ID", "CODEX_SESSION_ID",
+        "GEMINI_SESSION_ID",
+    ):
+        env.pop(key, None)
+    env.update({
+        "AWIKI_AGENT": "claude",
+        "AWIKI_CLAIMS_STORE": str(store),
+        "AWIKI_SKILL_PROFILE": "native-minimal",
+    })
+    payload = {
+        "tool_name": "Edit",
+        "tool_input": {"file_path": "skills/awiki/a-router/SKILL.md"},
+    }
+    proc = subprocess.run(
+        [sys.executable, str(hook)],
+        input=json.dumps(payload),
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        env=env, cwd=str(REPO_ROOT), timeout=30,
+    )
+    assert proc.returncode == 2, proc.stderr
+    assert "CLAIM COLLISION" in proc.stderr
+
+
 def test_manual_skill_never_receives_auto_load_flag_even_with_explicit_trigger():
     from skills_registry import routing_profiles as rp
 
@@ -212,6 +319,46 @@ def test_invalid_environment_warning_is_bounded():
     assert out["decision"] == "INVALID_PROFILE_NATIVE_MINIMAL"
     assert out["candidates"] == []
     assert len(out["warning"]) < 300
+
+
+def test_invalid_explicit_profile_error_omits_raw_value():
+    from skills_registry import routing_profiles as rp
+
+    raw = "synthetic-private-path/value"
+    with pytest.raises(rp.ProfileConfigurationError) as exc:
+        rp.resolve_profile(explicit=raw, env={})
+    assert "synthetic-private-path" not in str(exc.value)
+
+
+@pytest.mark.parametrize("value,marker", [
+    ("synthetic-private-path/value", "synthetic-private-path"),
+    ("redaction-marker-value", "redaction-marker-value"),
+    ("\x01" * 64, "\\x01"),
+])
+def test_invalid_environment_warning_omits_raw_value_and_is_bounded(value, marker):
+    from skills_registry import routing_profiles as rp
+
+    out = rp.select_skills(
+        _registry(), "debug this bug", profile=None,
+        env={"AWIKI_SKILL_PROFILE": value})
+    warning = out["warning"]
+    assert marker not in warning
+    assert rp.WARNING_MAX_CHARS < 300
+    assert len(warning) <= rp.WARNING_MAX_CHARS
+
+
+def test_invalid_environment_warning_is_truncated_after_formatting(monkeypatch):
+    from skills_registry import routing_profiles as rp
+
+    def long_error(_raw, _source):
+        raise rp.ProfileConfigurationError("x" * (rp.WARNING_MAX_CHARS + 80))
+
+    monkeypatch.setattr(rp, "_validate_profile", long_error)
+    resolved, source, warning = rp.resolve_profile_state(
+        profile=None, env={"AWIKI_SKILL_PROFILE": "made-up"})
+    assert (resolved, source) == ("native-minimal", "invalid")
+    assert len(warning) == rp.WARNING_MAX_CHARS
+    assert warning.endswith("...")
 
 
 def test_resolve_profile_state_fails_closed_for_invalid_env():

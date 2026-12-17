@@ -51,13 +51,24 @@ Highest priority first:
 6. global `AWIKI_SKILL_PROFILE`
 7. default `balanced-on-demand`
 
-Slugs are case-insensitive and strip punctuation: `codex-cli` becomes `CODEXCLI`.
-Invalid explicit values raise `ProfileConfigurationError` (a `ValueError`).
-Unknown environment values fail closed to `native-minimal`, emit
-`INVALID_PROFILE_NATIVE_MINIMAL`, include a bounded `warning` in the result, and
-disable optional discovery without disabling hard hooks. A zero or negative
-`limit` returns no candidates with policy decision `LIMIT_ZERO` and never
-silently clamps to one.
+When an `agent`, `model`, `task`, or `project` argument is omitted, the
+resolver reads the matching ambient `AWIKI_AGENT`, `AWIKI_MODEL`,
+`AWIKI_TASK`, or `AWIKI_PROJECT` value from the same environment mapping.
+Explicitly supplied dimensions take precedence over ambient context, so the
+hook, CLI, MCP tool, and cards share one precedence path. Slugs are
+case-insensitive and strip punctuation: `codex-cli` becomes `CODEXCLI`.
+
+Explicitly supplied invalid or blank `profile` values raise
+`ProfileConfigurationError` (a `ValueError`); omitting the profile is distinct
+from supplying an empty string. A present environment variable is validated
+even when its value is blank, including `AWIKI_SKILL_PROFILE` and scoped
+`AWIKI_SKILL_PROFILE_*` keys. Invalid environment values fail closed to
+`native-minimal`, emit `INVALID_PROFILE_NATIVE_MINIMAL`, include a warning in
+the result, and disable optional discovery without disabling hard hooks.
+Warnings and errors never echo the raw supplied value and warnings are bounded
+to 240 characters. A zero or negative `limit` returns no candidates with
+policy decision `LIMIT_ZERO` and never silently clamps to one, including when
+the resolved profile is `native-minimal`.
 
 Examples:
 

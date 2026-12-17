@@ -18,6 +18,7 @@ from . import routing
 
 
 DEFAULT_PROFILE = "balanced-on-demand"
+WARNING_MAX_CHARS = 240
 HARD_GUARD_BOUNDARY = (
     "HOOKS_OUTSIDE_PROFILE: mandatory safety, claims, privacy, provenance and "
     "verification hooks remain enforced; optional profiles cannot disable them."
@@ -83,22 +84,32 @@ def _slug(value: str | None) -> str:
     return re.sub(r"[^A-Za-z0-9]+", "", str(value or "").strip()).upper()
 
 
-def _specific_env(env: Mapping[str, str], dimension: str, value: str | None) -> str | None:
+def _specific_env(
+    env: Mapping[str, str], dimension: str, value: str | None
+) -> tuple[bool, str]:
+    """Return (saw_effective_context, raw_override) for one dimension.
+
+    Existence is tracked separately from the raw value so an explicitly present
+    blank/whitespace override is invalid rather than silently ignored.
+    """
     slug = _slug(value)
     if not slug:
-        return None
+        return False, ""
     key = f"AWIKI_SKILL_PROFILE_{dimension.upper()}_{slug}"
-    raw = str(env.get(key, "")).strip()
-    return raw or None
+    if key not in env:
+        return False, ""
+    raw = env[key]
+    return True, "" if raw is None else str(raw)
 
 
-def _validate_profile(raw: str, source: str) -> str:
-    raw_text = str(raw or "")
+def _validate_profile(raw: object, source: str) -> str:
+    raw_text = "" if raw is None else str(raw)
     profile = raw_text.strip().lower()
     if profile not in PROFILES:
-        shown = raw_text if len(raw_text) <= 64 else raw_text[:61] + "..."
+        # Never echo the supplied value: it may contain a private path, a
+        # credential-shaped token, or control characters that expand in repr().
         raise ProfileConfigurationError(
-            f"unknown routing profile {shown!r} from {source}; "
+            f"unknown routing profile from {source}; "
             f"valid: {', '.join(PROFILES)}"
         )
     return profile
@@ -182,19 +193,30 @@ def _profile_and_source(
     env: Mapping[str, str] | None,
 ) -> tuple[str, str]:
     environment = os.environ if env is None else env
-    if profile:
+    if profile is not None:
         return _validate_profile(profile, "explicit request"), "explicit"
 
-    candidates = (
-        ("project", _specific_env(environment, "project", project)),
-        ("task", _specific_env(environment, "task", task)),
-        ("model", _specific_env(environment, "model", model)),
-        ("agent", _specific_env(environment, "agent", agent)),
-        ("environment", str(environment.get("AWIKI_SKILL_PROFILE", "")).strip() or None),
-    )
-    for source, value in candidates:
-        if value:
-            return _validate_profile(value, source), source
+    # Omitted dimensions inherit the matching ambient context from the same
+    # environment mapping. Caller-supplied dimensions always win over ambient
+    # context, keeping CLI, MCP, hook and cards on one resolution path.
+    context = {
+        "project": (project if project is not None
+                    else environment.get("AWIKI_PROJECT")),
+        "task": (task if task is not None
+                 else environment.get("AWIKI_TASK")),
+        "model": (model if model is not None
+                  else environment.get("AWIKI_MODEL")),
+        "agent": (agent if agent is not None
+                  else environment.get("AWIKI_AGENT")),
+    }
+    for source in ("project", "task", "model", "agent"):
+        present, raw = _specific_env(environment, source, context[source])
+        if present:
+            return _validate_profile(raw, source), source
+    if "AWIKI_SKILL_PROFILE" in environment:
+        resolved = _validate_profile(
+            environment["AWIKI_SKILL_PROFILE"], "environment")
+        return resolved, "environment"
     return DEFAULT_PROFILE, "default"
 
 
@@ -209,18 +231,22 @@ def resolve_profile_state(
 ) -> tuple[str, str, str | None]:
     """Resolve a profile for selection APIs with fail-closed environment errors.
 
-    An explicit unknown profile raises ``ProfileConfigurationError``; an unknown
-    environment override fails closed to ``native-minimal`` and returns the
-    warning string so callers can explain the decision.
+    An explicit invalid or blank profile raises ``ProfileConfigurationError``; an
+    unknown or blank environment override fails closed to ``native-minimal`` and
+    returns the warning string so callers can explain the decision.
     """
+    explicit_supplied = profile is not None
     try:
         resolved, source = _profile_and_source(
             profile, agent=agent, model=model, task=task, project=project, env=env)
         return resolved, source, None
     except ProfileConfigurationError as exc:
-        if profile:
+        if explicit_supplied:
             raise
-        return "native-minimal", "invalid", str(exc)
+        warning = str(exc)
+        if len(warning) > WARNING_MAX_CHARS:
+            warning = warning[:WARNING_MAX_CHARS - 3].rstrip() + "..."
+        return "native-minimal", "invalid", warning
 
 
 def select_skills(
@@ -346,6 +372,7 @@ __all__ = [
     "PROFILES",
     "ProfileConfigurationError",
     "ProfilePolicy",
+    "WARNING_MAX_CHARS",
     "resolve_profile",
     "resolve_profile_state",
     "select_skills",
