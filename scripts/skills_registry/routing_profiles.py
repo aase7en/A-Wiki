@@ -93,10 +93,12 @@ def _specific_env(env: Mapping[str, str], dimension: str, value: str | None) -> 
 
 
 def _validate_profile(raw: str, source: str) -> str:
-    profile = str(raw or "").strip().lower()
+    raw_text = str(raw or "")
+    profile = raw_text.strip().lower()
     if profile not in PROFILES:
+        shown = raw_text if len(raw_text) <= 64 else raw_text[:61] + "..."
         raise ProfileConfigurationError(
-            f"unknown routing profile {raw!r} from {source}; "
+            f"unknown routing profile {shown!r} from {source}; "
             f"valid: {', '.join(PROFILES)}"
         )
     return profile
@@ -111,12 +113,15 @@ def resolve_profile(
     project: str | None = None,
     env: Mapping[str, str] | None = None,
 ) -> str:
-    """Resolve one profile with explicit > project > task > model > agent > env.
+    """Resolve one profile with explicit > project > task > model > agent >
+    global env > default.
 
     Specific context overrides outrank the process-wide ``AWIKI_SKILL_PROFILE``.
-    Unknown values raise so callers cannot silently claim a profile was applied.
+    Invalid explicit values raise ``ProfileConfigurationError``; invalid
+    environment overrides fail closed to ``native-minimal``. Use
+    ``resolve_profile_state`` when the warning text is also needed.
     """
-    resolved, _source = _profile_and_source(
+    resolved, _source, _warning = resolve_profile_state(
         explicit, agent=agent, model=model, task=task, project=project, env=env)
     return resolved
 
@@ -245,14 +250,14 @@ def select_skills(
             decision="INVALID_PROFILE_NATIVE_MINIMAL")
 
     policy = PROFILES[resolved]
+    if int(limit) <= 0:
+        return _disabled(resolved, source, decision="LIMIT_ZERO")
     if not str(text or "").strip():
         return _disabled(resolved, source, decision="NO_MATCH")
     if policy.max_candidates == 0:
         return _disabled(resolved, source)
 
-    requested = min(max(int(limit), 0), policy.max_candidates)
-    if requested == 0:
-        return _disabled(resolved, source, decision="LIMIT_ZERO")
+    requested = min(int(limit), policy.max_candidates)
 
     canonical = [
         skill for skill in (getattr(registry, "skills", []) or [])

@@ -115,6 +115,13 @@ def test_precedence_is_explicit_env_project_task_model_agent_default():
     ) == "guided-when-proven"
 
 
+def test_resolve_profile_fails_closed_for_invalid_environment():
+    from skills_registry import routing_profiles as rp
+
+    assert rp.resolve_profile(
+        env={"AWIKI_SKILL_PROFILE": "made-up"}) == "native-minimal"
+
+
 def test_invalid_environment_profile_fails_closed_to_native():
     from skills_registry import routing_profiles as rp
 
@@ -194,6 +201,17 @@ def test_manual_skill_never_receives_auto_load_flag_even_with_explicit_trigger()
         if item["name"] == "thai-domestic-invoice")
     assert candidate["reason"] == "EXPLICIT_TRIGGER"
     assert candidate["auto_load_candidate"] is False
+
+
+def test_invalid_environment_warning_is_bounded():
+    from skills_registry import routing_profiles as rp
+
+    out = rp.select_skills(
+        _registry(), "debug this bug", profile=None,
+        env={"AWIKI_SKILL_PROFILE": "x" * 10_000})
+    assert out["decision"] == "INVALID_PROFILE_NATIVE_MINIMAL"
+    assert out["candidates"] == []
+    assert len(out["warning"]) < 300
 
 
 def test_resolve_profile_state_fails_closed_for_invalid_env():
@@ -279,5 +297,27 @@ def test_negative_limit_returns_no_candidates_and_explicit_decision():
 
     out = rp.select_skills(
         _registry(), "debug this bug", profile="balanced-on-demand", limit=-5)
+    assert out["candidates"] == []
+    assert out["decision"] == "LIMIT_ZERO"
+
+
+@pytest.mark.parametrize("profile", [
+    "native-minimal", "balanced-on-demand",
+    "guided-when-proven", "manual-specialist",
+])
+def test_non_positive_limit_wins_for_every_profile(profile):
+    from skills_registry import routing_profiles as rp
+
+    out = rp.select_skills(
+        _registry(), "debug this bug", profile=profile, limit=0)
+    assert out["candidates"] == []
+    assert out["decision"] == "LIMIT_ZERO"
+
+
+def test_non_positive_limit_precedes_empty_text():
+    from skills_registry import routing_profiles as rp
+
+    out = rp.select_skills(
+        _registry(), "", profile="native-minimal", limit=-1)
     assert out["candidates"] == []
     assert out["decision"] == "LIMIT_ZERO"

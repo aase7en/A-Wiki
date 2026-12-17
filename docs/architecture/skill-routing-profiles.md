@@ -80,8 +80,9 @@ AWIKI_SKILL_PROFILE_PROJECT_AWIKI=balanced-on-demand
   `hard_guard_boundary` (plus `warning` for an invalid environment override).
 - compact cards: `scripts/skill-cards.py --query ... --profile ...`. Catalog mode
   (no query) honors and validates the profile too: `native-minimal` returns zero
-  cards, `manual-specialist` lists only manual-invocation cards, and invalid
-  environment overrides return the fail-closed warning.
+  cards, `manual-specialist` lists only manual-invocation cards (falling back to
+  canonical manual cards when the default core list has no manual entries), and
+  invalid environment overrides return the fail-closed warning.
 - offline benchmark: `scripts/skill-diet-benchmark.py --json`
 
 Every selection can expose `profile`, `profile_source`, `reason`,

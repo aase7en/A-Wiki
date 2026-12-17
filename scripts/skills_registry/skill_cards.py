@@ -113,6 +113,11 @@ def build_cards(
                 name for name in core_names
                 if name in skills and skills[name].get("invocation") == "manual"
             ]
+            if not catalog_names and tuple(core_names) == DEFAULT_CORE:
+                catalog_names = [
+                    name for name, skill in skills.items()
+                    if skill.get("invocation") == "manual"
+                ]
         for name in catalog_names:
             if name in skills:
                 cards.append(_card(skills[name], match="CORE_CATALOG", score=0,

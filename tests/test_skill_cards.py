@@ -168,6 +168,12 @@ def test_catalog_mode_manual_specialist_only_lists_manual_cards(registry):
     assert [c["name"] for c in out["cards"]] == ["interview"]
 
 
+def test_catalog_mode_manual_specialist_falls_back_to_manual_cards(registry):
+    out = build_cards(registry, query=None, profile="manual-specialist")
+    assert [c["name"] for c in out["cards"]] == ["interview"]
+    assert out["decision"] == "DISCOVER_ONLY"
+
+
 def test_catalog_mode_reports_profile_source(registry):
     out = build_cards(
         registry, query=None,
