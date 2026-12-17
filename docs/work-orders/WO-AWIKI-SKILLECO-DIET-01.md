@@ -1,0 +1,109 @@
+# WO-AWIKI-SKILLECO-DIET-01 — model-native skill routing profiles (Issue #76)
+
+Status: CLAIMED / PHASE_A_EVIDENCE
+Owner: codex
+Claimed: 2026-12-17 Asia/Bangkok
+Branch: codex/skill-diet-20261217
+Base: origin/main@7fd0297d34c2793970a4b677a14c3de3ecc56084
+Parent: Issue #76 (SKILL-ECO), comments 7776164749 and 7776236914
+Authority: `skills-registry.json`, `scripts/skills_registry/routing.py`, existing hooks/MCP.
+This is not a second router, registry, claim system, or scheduler.
+
+## Goal
+
+Make capable-model reasoning the default while retaining targeted on-demand skill
+discovery, specialist workflows, and non-optional safety/governance guards. Add a
+small reversible policy layer over the canonical `routing.route()` matcher rather
+than duplicating match logic. Measure the policy before claiming token savings.
+
+## Required outcome
+
+1. Four explicit profiles: `native-minimal`, `balanced-on-demand`,
+   `guided-when-proven`, and `manual-specialist`.
+2. Deterministic precedence for explicit request, environment, project, task,
+   model, agent, then repository default. Invalid values fail closed.
+3. `native-minimal` returns zero optional skills and never invokes the generic
+   `a-flow` fallback.
+4. `balanced-on-demand` permits explicit candidates and description-based
+   suggestions, but not the generic full-workflow fallback.
+5. `guided-when-proven` preserves current routing behavior for compatibility.
+6. `manual-specialist` only surfaces user-specialist/manual skills when the
+   specialist profile is explicitly selected.
+7. Selection exposes profile, reason, auto-body-load eligibility, and bounded
+   skip reasons without dumping skill inventories.
+8. Integrate the policy into the existing Claude prompt hook, MCP `skill_route`,
+   compact skill-card CLI, and profile CLI. Hard hooks remain outside this toggle.
+9. Add an offline matched A/B/C fixture with at least 12 Thai/English cases and
+   actual local latency/candidate-size data. Do not invent provider token,
+   billing, or model-quality measurements.
+10. Regenerate/check canonical skill surfaces without editing them by hand, run
+    targeted and related tests, privacy/secret checks, exact-head CI, and
+    post-merge runtime verification.
+
+## Allowed scope
+
+- NEW `scripts/skills_registry/routing_profiles.py`
+- NEW `scripts/skill-diet-benchmark.py`
+- NEW `tests/test_skill_routing_profiles.py`
+- NEW `tests/test_skill_diet_benchmark.py`
+- NEW `tests/fixtures/skill_diet_benchmark.json`
+- NEW `docs/architecture/skill-routing-profiles.md`
+- `scripts/skills_registry/skill_cards.py`
+- `scripts/skill-cards.py`
+- `scripts/hooks/check_a_route.py`
+- `scripts/lib/neural_spine_mcp.py`
+- `tests/test_skill_cards.py`
+- `tests/test_a_route_hook.py`
+- `tests/test_a_focus_mcp.py`
+- `tests/test_neural_spine_mcp.py`
+- `tests/test_user_journey_e2e.py`
+- this Work Order and the one `COLLAB.md` claim row
+
+## Forbidden
+
+- `skills-registry.json`, `scripts/skills_registry/routing.py`, generated skill
+  surfaces, global/account plugin settings, hooks registry/dispatcher, secrets,
+  external installs, paid provider calls, destructive deletion, or force-push.
+- Editing another owner's active scope. Existing PR #110/#111 registry work must
+  merge or release before any canonical registry/generated-surface change.
+- Treating a skill catalog count as provider context/billing evidence.
+
+## Verification
+
+```text
+python -m pytest tests/test_skill_routing_profiles.py tests/test_skill_diet_benchmark.py tests/test_skill_cards.py tests/test_a_route_hook.py tests/test_a_focus_mcp.py tests/test_neural_spine_mcp.py -q
+python scripts/skill-diet-benchmark.py --json
+python scripts/regen-skill-surfaces.py --validate
+python scripts/regen-skill-surfaces.py --check
+python scripts/verify-skill-surfaces.py --json
+python scripts/check-privacy.py
+git diff --check
+```
+
+## Phase A evidence — 2026-12-17
+
+- Local checkout: `D:\GitHub\A-Wiki`, clean `main@7fd0297d`, exactly equal to
+  freshly fetched `origin/main`.
+- Isolated owner worktree:
+  `C:\Users\aase7en\.codex\worktrees\A-Wiki\skill-diet-01`.
+- GitHub authority read live: Issue #76 open; PR #110 open/clean; PR #111
+  open/blocked with unrelated Core failure; Issue #102 claim-publication active.
+- Registry: 250 entries, 203 canonical (191 auto, 12 manual), 47 deprecated.
+- Existing SKILLECO-16 and TOKNIT-15 durable rows remain active although their
+  source heads are ancestors of `main`; they were not modified or impersonated.
+- Preflight: branch/reachability/clean/hooks-registry pass. `.codex/hooks` is a
+  Git symlink placeholder checked out as a 16-byte text file under
+  `core.symlinks=false`; preflight therefore reports missing child hook paths.
+  The target `.claude/hooks/*` files exist. No tracked repo fix is made here.
+- SundayMCP was not exposed as a tool in this session. Direct local PowerShell,
+  Git, GitHub CLI, and repository scripts were used; no RDC was used.
+
+## Checkpoints
+
+### 2026-12-17 — claim publication
+
+- Durable claim generation 1, cache state RECONCILED.
+- No source mutation yet.
+- Next safe action: commit and push this Work Order plus its conductor claim row,
+  then create RED tests for the profile policy layer.
+
