@@ -356,3 +356,43 @@ git diff --check
   verification have not occurred.
 - Next safe action: push this candidate, update PR #112 with the exact SHAs and
   evidence, then wait for hosted CI and fresh-context review on the new head.
+
+
+### 2026-12-17 — MCP explicit-null profile boundary
+
+- Fresh-context exact-SHA review of
+  `5afc4a8187eccabfe7b9ce214af291b560baed5a` returned `CHANGES_REQUIRED` for
+  one P2: a supplied JSON `profile: null` was treated as omission, so a matching
+  request fell through to `balanced-on-demand` with `auto_load_candidate=true`.
+- RED: added MCP regressions for supplied `null` with matching text, empty text,
+  and `limit=0`; `python -m pytest tests/test_a_focus_mcp.py -q` produced 3
+  failures and 41 passes because the handler did not raise.
+- GREEN:
+  - `routing_profiles.validate_supplied_profile()` validates explicitly supplied
+    values without equating `None` to omission, and `_validate_profile()` rejects
+    non-string values without echoing them.
+  - MCP `tool_skill_route()` validates a present `profile` key before selection;
+    omitting the key still inherits ambient context or the balanced default.
+  - Added regressions covering `null` with matching text, empty text, and
+    `limit=0`, plus non-string values `0`, `False`, `[]`, and `{}`.
+  - Updated `docs/architecture/skill-routing-profiles.md` with the JSON-boundary
+    contract.
+- Exact source candidate: `d12e7d7f88c7269ea9e3ea41be6a9b1779c7e390`
+  (`fix(skilleco): reject supplied null MCP profiles`); this checkpoint commit
+  adds only this Work Order evidence.
+- Exact candidate verification:
+  - `python -m pytest tests/test_a_focus_mcp.py tests/test_skill_routing_profiles.py -q`:
+    82 passed.
+  - focused profiles/cards/MCP/hook suite: 154 passed.
+  - 8-file related matrix: 238 passed, 1 skipped in 188.24s.
+  - `python scripts/skill-diet-benchmark.py --json`: PASS.
+  - `python scripts/regen-skill-surfaces.py --validate`: PASS;
+    `--check`: PASS (14 surfaces match).
+  - `python scripts/verify-skill-surfaces.py --json`: PASS (250 total / 203
+    canonical / 47 deprecated / 23 triggered).
+  - `python scripts/check-privacy.py`: PASS.
+  - `python -m py_compile` on modified scripts: PASS; `git diff --check`: PASS.
+- Status remains `CLAIMED / PHASE_E_VERIFICATION`; hosted CI and a fresh
+  independent review are required on the new final head.
+- Next safe action: push this candidate and checkpoint, update PR #112, wait for
+  hosted CI, and rerun fresh-context independent review on the final head.
