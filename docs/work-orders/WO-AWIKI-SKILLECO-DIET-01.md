@@ -1,10 +1,15 @@
 # WO-AWIKI-SKILLECO-DIET-01 — model-native skill routing profiles (Issue #76)
 
-Status: CLAIMED / PHASE_E_VERIFICATION
+Status: DONE — merged and post-merge verified
 Owner: codex
 Claimed: 2026-12-17 Asia/Bangkok
+Closed: 2026-12-18 Asia/Bangkok
 Branch: codex/skill-diet-20261217
+Closeout branch: codex/skill-diet-closeout-20261218
 Base: origin/main@7fd0297d34c2793970a4b677a14c3de3ecc56084
+Merged: PR #112 -> cf93784011f210941ce51b762b5604b1eccf2f25 (2026-12-17)
+Final PR head: 18371b4934ac9a91afc2997759d6df4e1b6a1f28
+Exact source candidate: d12e7d7f88c7269ea9e3ea41be6a9b1779c7e390
 Parent: Issue #76 (SKILL-ECO), comments 7776164749 and 7776236914
 Authority: `skills-registry.json`, `scripts/skills_registry/routing.py`, existing hooks/MCP.
 This is not a second router, registry, claim system, or scheduler.
@@ -396,3 +401,54 @@ git diff --check
   independent review are required on the new final head.
 - Next safe action: push this candidate and checkpoint, update PR #112, wait for
   hosted CI, and rerun fresh-context independent review on the final head.
+
+### 2026-12-18 — merge, post-main verification, and closeout
+
+- PR #112 merged into `main` as
+  `cf93784011f210941ce51b762b5604b1eccf2f25` at 2026-12-17T18:47:11Z
+  from final PR head `18371b4934ac9a91afc2997759d6df4e1b6a1f28`.
+  The exact implementation source candidate remains
+  `d12e7d7f88c7269ea9e3ea41be6a9b1779c7e390`.
+- Independent fresh-context, read-only review on the exact final PR head
+  returned `VERDICT: APPROVE` after direct MCP/ambient-context probes and
+  review of policy, integration, and regression coverage.
+- Hosted CI on the final PR head passed `Core verification`, `py38-smoke`,
+  and `loop-contract`.
+- Post-main `A-Wiki Core CI` run `50130187896` on `cf937840` completed
+  `SUCCESS`.
+- Post-merge verification on clean `main@cf937840`:
+  - `python scripts/skill-cards.py --json`: exit 0; `balanced-on-demand`,
+    source `default`, `DISCOVER_ONLY`, 8 cards.
+  - `python scripts/skill-cards.py --profile manual-specialist --json`:
+    exit 0; `manual-specialist`, source `explicit`, `DISCOVER_ONLY`, 8 cards.
+  - `python scripts/skill-diet-benchmark.py`: PASS; 14 matched cases;
+    `native-minimal` 0 candidates / 28 bytes / 0 auto-load / 0 no-match;
+    `balanced-on-demand` 8 / 1,625 / 6 / 7;
+    `guided-when-proven` 12 / 2,357 / 6 / 3; provider tokens/billing/model
+    quality `UNAVAILABLE/NOT_MEASURED`.
+  - `python scripts/verify-skill-surfaces.py --json`: `ok: true`; 250 total /
+    203 canonical / 47 deprecated / 23 triggered.
+  - `python scripts/regen-skill-surfaces.py --validate`: PASS;
+    `--check`: PASS (14 surfaces match).
+  - `python scripts/check-privacy.py`: PASS.
+  - `git diff --check 7fd0297d..cf937840`: PASS.
+  - Targeted six-file profiles/benchmark/cards/hook/MCP suite: 181 passed.
+- Local environment note: the system temp volume was full on the Windows
+  checkout, causing pytest `tmp_path` fixture setup `OSError` before test
+  execution. Redirecting `TEMP`/`TMP` to a scratch directory on another local
+  volume produced the clean 181-pass run. This was an environment allocation
+  failure, not a code regression; hosted CI remained green.
+- Phase D disposition: no registry deprecation/alias batch was executed in
+  this Work Order. Issue #76's 31-candidate quarantine proposal explicitly
+  requires operator approval and was not approved; historical active claims
+  `WO-AWIKI-SKILLECO-16` and `WO-AWIKI-TOKNIT-15` plus open PR #110
+  (`dynamic-model-router`) and PR #111 (bounded engineering consultations)
+  overlap the registry/generated-surface scope. No approved duplicate set was
+  available, and the Work Order forbade registry/generated-surface mutation
+  while those owners remained active. This remains follow-up work under
+  Issue #76, not silently performed or claimed complete.
+- `skills-registry.json`, `scripts/skills_registry/routing.py`, generated
+  surfaces, hooks registry/dispatcher, AGENTS.md/CLAUDE.md, secrets, and
+  vendored sources were not modified.
+- Claim status: `WO-AWIKI-SKILLECO-DIET-01` marked DONE and released in this
+  closeout commit; Issue #76 remains open for separately approved follow-up.
