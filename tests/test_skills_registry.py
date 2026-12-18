@@ -28,7 +28,7 @@ from skills_registry import (  # noqa: E402  (import after sys.path insert)
     Registry,
     validate_registry,
 )
-from skills_registry.scan import classify_domain, classify_lifecycle  # noqa: E402
+from skills_registry.scan import classify_domain, classify_lifecycle, parse_frontmatter  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -643,6 +643,63 @@ class TestConstants:
 
     def test_statuses_match_design(self) -> None:
         assert VALID_STATUSES == {"canonical", "alias", "deprecated"}
+
+
+class TestFrontmatterBlockScalars:
+    """SKILL.md frontmatter parser must resolve block scalars, not leak headers."""
+
+    def test_folded_scalar_resolves_and_isolates_nested_keys(self) -> None:
+        content = (
+            "---\n"
+            "name: demo\n"
+            "description: >\n"
+            "  First line.\n"
+            "  Second line.\n"
+            "metadata:\n"
+            "  author: Ada\n"
+            "  version: \"1.0\"\n"
+            "---\n"
+        )
+        fm = parse_frontmatter(content)
+        assert fm["description"] == "First line. Second line.\n"
+        assert fm["name"] == "demo"
+        assert "author" not in fm
+        assert "version" not in fm
+
+    def test_literal_strip_preserves_colons_and_stops_at_next_key(self) -> None:
+        content = (
+            "---\n"
+            "description: |-\n"
+            "  First line: keep colon\n"
+            "  second line\n"
+            "name: demo\n"
+            "---\n"
+        )
+        fm = parse_frontmatter(content)
+        assert fm["description"] == "First line: keep colon\nsecond line"
+        assert fm["name"] == "demo"
+
+    @pytest.mark.parametrize(
+        ("header", "body", "expected"),
+        [
+            (">-", "  one\n  paragraph\n", "one paragraph"),
+            ("|2-", "  line one\n    indented\n", "line one\n  indented"),
+            (">-2", "  one\n  paragraph\n", "one paragraph"),
+        ],
+    )
+    def test_chomping_and_indentation_indicators(
+        self, header: str, body: str, expected: str
+    ) -> None:
+        content = f"---\ndescription: {header}\n{body}next: value\n---\n"
+        fm = parse_frontmatter(content)
+        assert fm["description"] == expected
+        assert fm["next"] == "value"
+
+    def test_literal_keep_chomping_preserves_trailing_blank_lines(self) -> None:
+        content = "---\ndescription: |+\n  line one\n\nnext: value\n---\n"
+        fm = parse_frontmatter(content)
+        assert fm["description"] == "line one\n\n"
+        assert fm["next"] == "value"
 
 
 class TestConsoleEncodingResilience:

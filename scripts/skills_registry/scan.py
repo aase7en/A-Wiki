@@ -40,40 +40,152 @@ except ImportError:  # direct script run (python scripts/skills_registry/scan.py
 # Frontmatter parsing (manual — no PyYAML dependency, per repo convention)
 # ---------------------------------------------------------------------------
 
-def parse_frontmatter(content: str) -> dict[str, Any]:
-    """Parse YAML frontmatter from a markdown file into a dict.
+_BLOCK_SCALAR_HEADER_RE = re.compile(
+    r"^(?P<style>[|>])(?P<flags>(?:[+-][1-9]?|[1-9][+-]?)?)(?:\s+#.*)?$"
+)
 
-    Handles scalar values and inline lists ``[a, b]``. Good enough for
-    SKILL.md frontmatter (which is intentionally simple).  Mirrors the
-    pattern in scripts/gen-index.py.
+
+def _leading_spaces(line: str) -> int:
+    return len(line) - len(line.lstrip(" "))
+
+
+def _fold_block_lines(lines: list[str]) -> str:
+    """Apply YAML folded-scalar line folding to already-dedented lines."""
+    nonempty = [i for i, line in enumerate(lines) if line]
+    if not nonempty:
+        return "\n" * len(lines)
+
+    first = nonempty[0]
+    parts: list[str] = ["\n" * first, lines[first]]
+    prev_i = first
+    prev_more_indented = lines[first].startswith((" ", "\t"))
+
+    for curr_i in nonempty[1:]:
+        curr = lines[curr_i]
+        curr_more_indented = curr.startswith((" ", "\t"))
+        blank_lines = curr_i - prev_i - 1
+        if not prev_more_indented and not curr_more_indented:
+            sep = " " if blank_lines == 0 else "\n" * blank_lines
+        else:
+            sep = "\n" * (blank_lines + 1)
+        parts.extend((sep, curr))
+        prev_i = curr_i
+        prev_more_indented = curr_more_indented
+
+    trailing_blank_lines = len(lines) - 1 - prev_i
+    parts.append("\n" * (1 + trailing_blank_lines))
+    return "".join(parts)
+
+
+def _parse_block_scalar(
+    raw_lines: list[str],
+    key_indent: int,
+    style: str,
+    flags: str,
+) -> str:
+    """Resolve a YAML ``|`` (literal) or ``>`` (folded) block scalar."""
+    explicit_indent = next((int(c) for c in flags if c.isdigit()), None)
+    if explicit_indent is not None:
+        content_indent = key_indent + explicit_indent
+    else:
+        first_text = next((line for line in raw_lines if line.strip()), "")
+        content_indent = _leading_spaces(first_text) if first_text else key_indent + 1
+
+    lines: list[str] = []
+    for line in raw_lines:
+        if not line.strip():
+            lines.append("")
+        elif len(line) >= content_indent:
+            lines.append(line[content_indent:])
+        else:
+            # Malformed YAML: preserve visible text rather than crashing.
+            lines.append(line.lstrip(" "))
+
+    if style == "|":
+        raw = "".join(line + "\n" for line in lines)
+    else:
+        raw = _fold_block_lines(lines)
+
+    chomp = "-" if "-" in flags else "+" if "+" in flags else ""
+    if chomp == "-":
+        return raw.rstrip("\n")
+    if chomp == "+":
+        return raw
+    clipped = raw.rstrip("\n")
+    return clipped + "\n" if clipped else ""
+
+
+def parse_frontmatter(content: str) -> dict[str, Any]:
+    """Parse top-level YAML frontmatter from a markdown file into a dict.
+
+    Handles scalar values, inline lists ``[a, b]``, and YAML literal/folded
+    block scalars (including chomping and indentation indicators). Nested
+    mapping keys are intentionally ignored rather than leaked to the top level.
+    Good enough for SKILL.md frontmatter without a PyYAML dependency.
     """
-    if not content.startswith("---"):
+    lines = content.splitlines()
+    if not lines or lines[0].lstrip("\ufeff").rstrip() != "---":
         return {}
-    end = content.find("\n---", 3)
+    end = next((i for i in range(1, len(lines)) if lines[i].rstrip() == "---"), -1)
     if end < 0:
         return {}
-    fm = content[3:end]
+
+    fm_lines = lines[1:end]
     out: dict[str, Any] = {}
-    for line in fm.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
+    i = 0
+    while i < len(fm_lines):
+        raw_line = fm_lines[i]
+        if not raw_line.strip() or raw_line.lstrip().startswith("#"):
+            i += 1
             continue
-        if ":" not in line:
+        indent = _leading_spaces(raw_line)
+        if indent != 0:
+            i += 1
             continue
-        key, _, val = line.partition(":")
+        if ":" not in raw_line:
+            i += 1
+            continue
+
+        key, _, val = raw_line.partition(":")
         key = key.strip()
         val = val.strip()
         if not key:
+            i += 1
             continue
-        # inline list
+
+        block_match = _BLOCK_SCALAR_HEADER_RE.fullmatch(val)
+        if block_match:
+            raw_block: list[str] = []
+            j = i + 1
+            while j < len(fm_lines):
+                nxt = fm_lines[j]
+                if not nxt.strip():
+                    raw_block.append("")
+                    j += 1
+                    continue
+                if _leading_spaces(nxt) <= indent:
+                    break
+                raw_block.append(nxt)
+                j += 1
+            out[key] = _parse_block_scalar(
+                raw_block,
+                indent,
+                block_match.group("style"),
+                block_match.group("flags"),
+            )
+            i = j
+            continue
+
         if val.startswith("[") and val.endswith("]"):
             items = [v.strip().strip("'\"") for v in val[1:-1].split(",") if v.strip()]
             out[key] = items
         else:
-            # strip quotes
-            if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
+            if (val.startswith('"') and val.endswith('"')) or (
+                val.startswith("'") and val.endswith("'")
+            ):
                 val = val[1:-1]
             out[key] = val
+        i += 1
     return out
 
 
