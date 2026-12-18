@@ -1,10 +1,14 @@
 # WO-AWIKI-SKILLECO-PARSER-01 — canonical frontmatter block-scalar parser repair (Issue #76)
 
-Status: CLAIMED(codex) — parser implemented; PR/CI pending
+Status: DONE — merged and post-merge verified
 Owner: codex
 Claimed: 2026-12-18 Asia/Bangkok
+Closed: 2026-12-18 Asia/Bangkok
 Branch: codex/skill-diet-parser-20261218
+Closeout branch: codex/skill-diet-parser-closeout-20261218
 Base: origin/main@a199f283727b25641aad5a0ad0426601c4c057c1
+Merged: PR #114 -> f5a3231fd1197d7dd3afe58a7d5c16b8b2e7af73 (2026-12-18)
+Final PR head: 1a15e3c6af685eebaf8ff8517e5793bdeb0f39a1
 Parent: Issue #76 (SKILL-ECO), inherited from WO-AWIKI-SKILLECO-DIET-01 Phase D follow-up
 
 ## Goal
@@ -63,3 +67,38 @@ git diff --check
 - Next safe action: commit and push the parser, tests, and this WO; open a draft PR with `## Loop-Evidence` referencing Issue #76; verify exact-head review/CI; merge; post-merge verify; then release the durable claim row.
 - 2026-12-18 codex: PR #114 exact-head Core CI caught a machine-specific local patch path in this WO reference; replaced it with a public-safe private-work-directory description. No source or behavior changed; re-running security, privacy, parser parity, and surface checks on the corrected head.
 - 2026-12-18 codex: Independent PyYAML parity found a valid-YAML edge mismatch in the first parser candidate: whitespace-only block-scalar lines indented beyond the content indent were discarded. Added a failing regression test (RED: 1 failed), then fixed raw-line preservation and dedent ordering. GREEN: parser tests 7 passed; related registry/scan suite 120 passed; expanded synthetic PyYAML parity 860 valid cases plus all 87 tracked block-scalar description files, 0 mismatches.
+
+### 2026-12-18 — merge, post-main verification, and closeout
+
+- PR #114 merged into `main` as
+  `f5a3231fd1197d7dd3afe58a7d5c16b8b2e7af73` at 2026-12-18T10:06:09Z
+  from final PR head `1a15e3c6af685eebaf8ff8517e5793bdeb0f39a1`.
+- Hosted PR CI on the exact final head passed `Core verification`,
+  `py38-smoke`, and `loop-contract`. The repository's hosted Codex review
+  completed on the same exact head with no findings; an additional
+  fresh-context review recorded scope, parser semantics, and synthetic
+  PyYAML parity checks with no blocking findings.
+- Post-main `A-Wiki Core CI` run `50272618497` on `f5a3231f` completed
+  `SUCCESS`.
+- Post-merge verification on clean `main@f5a3231f`:
+  - `pytest tests/test_skills_registry.py::TestFrontmatterBlockScalars -q`:
+    7 passed.
+  - Related registry/scan suite: 120 passed.
+  - Independent PyYAML 6.0.3 parity over 1,254 tracked `SKILL.md` files:
+    87 block-scalar description files checked, 0 mismatches; the six
+    affected source descriptions resolve to real text rather than indicator
+    headers.
+  - `regen-skill-surfaces.py --validate`: PASS; `--check`: PASS
+    (14 surfaces); `verify-skill-surfaces.py --json`: `ok: true`
+    (250 total / 203 canonical / 47 deprecated / 23 triggered).
+  - Security pattern scan: 0 new findings (51 baseline findings);
+    `check-privacy.py` PASS; `git diff --check` PASS.
+- Phase D persistence remains gated: this parser-only slice intentionally
+  does not mutate `skills-registry.json` or generated capability-map output.
+  Active overlapping durable claims (`WO-AWIKI-102-CLAIM-PUBLICATION` on
+  `COLLAB.md`; `WO-AWIKI-SKILLECO-16` on `skills-registry.json`) and open
+  overlapping PRs #110/#111 prevent a competing registry/capability-map
+  repair; no named deprecation/alias batch has operator approval.
+- Claim status: `WO-AWIKI-SKILLECO-PARSER-01` marked DONE and released in
+  this closeout commit. Issue #76 remains open for separately approved,
+  non-overlapping Phase D follow-up.
