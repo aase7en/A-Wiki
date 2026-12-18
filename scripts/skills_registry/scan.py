@@ -93,10 +93,10 @@ def _parse_block_scalar(
 
     lines: list[str] = []
     for line in raw_lines:
-        if not line.strip():
-            lines.append("")
-        elif len(line) >= content_indent:
+        if len(line) >= content_indent:
             lines.append(line[content_indent:])
+        elif not line.strip():
+            lines.append("")
         else:
             # Malformed YAML: preserve visible text rather than crashing.
             lines.append(line.lstrip(" "))
@@ -160,7 +160,7 @@ def parse_frontmatter(content: str) -> dict[str, Any]:
             while j < len(fm_lines):
                 nxt = fm_lines[j]
                 if not nxt.strip():
-                    raw_block.append("")
+                    raw_block.append(nxt)
                     j += 1
                     continue
                 if _leading_spaces(nxt) <= indent:

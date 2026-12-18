@@ -702,6 +702,25 @@ class TestFrontmatterBlockScalars:
         assert fm["next"] == "value"
 
 
+    def test_whitespace_only_content_lines_are_preserved(self) -> None:
+        content = (
+            "---\n"
+            "literal: |\n"
+            "  one\n"
+            "    \n"
+            "  two\n"
+            "folded: >-\n"
+            "  one\n"
+            "    \n"
+            "  two\n"
+            "next: value\n"
+            "---\n"
+        )
+        fm = parse_frontmatter(content)
+        assert fm["literal"] == "one\n  \ntwo\n"
+        assert fm["folded"] == "one\n  \ntwo"
+        assert fm["next"] == "value"
+
 class TestConsoleEncodingResilience:
     """regen-skill-surfaces.py must not die on non-UTF-8 consoles.
 
