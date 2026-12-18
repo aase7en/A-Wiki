@@ -33,6 +33,7 @@ import os
 import subprocess
 import tempfile
 import time
+import unicodedata
 import uuid
 from pathlib import Path
 from typing import Any
@@ -90,9 +91,11 @@ def store_path() -> Path:
 # --------------------------------------------------------------------------- IO
 
 def _read() -> dict[str, Any]:
+    # RecursionError: a document nested too deep for the JSON reader is one
+    # it cannot load, as a file that is no JSON; it raised out of the reader.
     try:
         data = json.loads(_STORE.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return {"claims": []}
     if not isinstance(data, dict) or not isinstance(data.get("claims"), list):
         return {"claims": []}
@@ -114,14 +117,33 @@ def _write(data: dict[str, Any]) -> bool:
             except OSError:
                 pass
             raise
-    except OSError:
+    # UnicodeEncodeError: a lone surrogate in a row's text cannot be written.
+    # The store is left as it was; it raised out of the write-back, and the
+    # live rows of the same store were hidden behind it.
+    except (OSError, UnicodeEncodeError):
         return False  # legacy cache callers fail open; durable mirror checks this.
     return True
 
 
+def _is_live(c: Any, now: float) -> bool:
+    """Whether one entry of the store is a claim whose lease has not ended.
+
+    An entry that is no claim, or whose lease ``float()`` cannot read (one
+    too large for it included), is passed over. Reading the store raised on
+    it, so every consumer saw no claim at all, and a live claim behind it
+    was hidden.
+    """
+    if not isinstance(c, dict):
+        return False
+    try:
+        return float(c.get("lease_until", 0)) > now
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
 def _prune(data: dict[str, Any]) -> tuple[dict[str, Any], bool]:
     now = time.time()
-    kept = [c for c in data["claims"] if float(c.get("lease_until", 0)) > now]
+    kept = [c for c in data["claims"] if _is_live(c, now)]
     changed = len(kept) != len(data["claims"])
     data["claims"] = kept
     return data, changed
@@ -346,12 +368,17 @@ def _rel(file_path: str) -> str:
 
 
 def _matches(path: str, glob: str) -> bool:
-    g = glob.replace("\\", "/")
-    if fnmatch.fnmatch(path, g):
+    """Whether a scope item covers a path, as the durable table compares
+    them: in one Unicode form, without case, a backslash a separator. The
+    session reader compared them as spelled, and a scope typed in another
+    case or form covered nothing."""
+    p = unicodedata.normalize("NFC", path.replace("\\", "/")).casefold()
+    g = unicodedata.normalize("NFC", glob.replace("\\", "/")).casefold()
+    if fnmatch.fnmatchcase(p, g):
         return True
     # "skills/awiki/**" should cover skills/awiki/x/y.md; fnmatch's * spans '/'
     # already, but a trailing /** must also match the dir itself.
-    if g.endswith("/**") and (path == g[:-3] or path.startswith(g[:-2])):
+    if g.endswith("/**") and (p == g[:-3] or p.startswith(g[:-2])):
         return True
     return False
 
@@ -361,11 +388,61 @@ def _is_reconciled_cache(c: dict[str, Any]) -> bool:
     generation = c.get("generation")
     return (
         c.get("ownership_state") == "RECONCILED"
-        and bool((c.get("task_id") or "").strip())
+        and bool(str(c.get("task_id") or "").strip())
         and isinstance(generation, int)
         and not isinstance(generation, bool)
         and generation >= 1
     )
+
+
+def _scope_items(c: dict[str, Any]) -> list[str]:
+    """The patterns of one claim's scope, each as the durable table spells
+    an item: separated by a semicolon or a comma, stripped of space, the
+    empty ones dropped, a leading ``./`` dropped.
+
+    A scope typed as one string is one item, and not one character at a
+    time: iterated so, its ``*`` covered every file. A scope typed as a
+    mapping is read by its keys, as iteration always read it, so a claim
+    that protected its files keeps protecting them. An item that is not
+    text is no pattern."""
+    scope = c.get("scope")
+    if isinstance(scope, str):
+        scope = [scope]
+    elif isinstance(scope, dict):
+        scope = list(scope)
+    if not isinstance(scope, (list, tuple, set, frozenset)):
+        return []
+    items: list[str] = []
+    for g in scope:
+        if not isinstance(g, str):
+            continue
+        for part in g.replace(",", ";").split(";"):
+            part = part.strip()
+            while part.startswith("./"):
+                part = part[2:]
+            if part and part not in items:
+                items.append(part)
+    return items
+
+
+def _is_own(c: dict[str, Any], agent: str) -> bool:
+    """Whether one claim is the caller's own. The name is compared in lower
+    case, as the durable table compares it. Folded, `STRASSE` would be the
+    name of an agent called `straße`; the durable table keeps the two apart,
+    and so does this."""
+    return (str(c.get("agent") or "").strip().lower()
+            == str(agent or "").strip().lower())
+
+
+def unexpired() -> list[dict[str, Any]]:
+    """The unexpired claims, and the store left as it is.
+
+    `live` reaps, and so writes. A reader that only asks, as the hook does,
+    must not write: between its read and its write another process may add
+    a claim, which the write then drops.
+    """
+    data, _changed = _prune(_read())
+    return list(data["claims"])
 
 
 def collision(file_path: str, agent: str) -> dict[str, Any] | None:
@@ -373,12 +450,12 @@ def collision(file_path: str, agent: str) -> dict[str, Any] | None:
     path = _rel(file_path)
     if not path:
         return None
-    for c in live():
+    for c in unexpired():
         if not _is_reconciled_cache(c):
             continue
-        if c.get("agent") == agent:
+        if _is_own(c, agent):
             continue
-        for g in c.get("scope") or []:
+        for g in _scope_items(c):
             if _matches(path, g):
                 return c
     return None
