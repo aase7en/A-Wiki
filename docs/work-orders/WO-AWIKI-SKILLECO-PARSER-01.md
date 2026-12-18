@@ -34,7 +34,7 @@ Fix the canonical SKILL.md frontmatter parser so YAML literal (`|`) and folded (
 
 ## Reference pattern
 
-- Prepared Phase D parser candidate in `D:\Temp\awiki-skill-diet-phase-d-description-repair-20261218.patch` (SHA-256 `47188BF6AD1695695C1186271201F6694217F0066FBA3FF9C479387B1A33B307`) for the parser semantics and regression cases only.
+- Prepared Phase D parser candidate held in the private work directory (not committed; SHA-256 `47188BF6AD1695695C1186271201F6694217F0066FBA3FF9C479387B1A33B307`) for the parser semantics and regression cases only.
 - Canonical structured `parse_frontmatter` callers: `scripts/skills_registry/scan.py`, `scripts/new-skill.py`, `scripts/regen-skill-surfaces.py` (via draft build).
 
 ## Steps
@@ -61,3 +61,4 @@ git diff --check
 - 2026-12-18 codex: GREEN — parser tests 6 passed; related registry/scan suite 119 passed. Independent PyYAML 6.0.3 parity over 1,254 tracked `SKILL.md` files checked 87 block-scalar descriptions with 0 mismatches. All six affected source files resolve to real descriptions; registry rows remain untouched by this parser-only slice.
 - 2026-12-18 codex: `regen-skill-surfaces.py --validate` PASS; `--check` PASS (14 surfaces); `verify-skill-surfaces.py --json` `ok: true` (250/203/47/23); `check-privacy.py` PASS; `git diff --check` PASS.
 - Next safe action: commit and push the parser, tests, and this WO; open a draft PR with `## Loop-Evidence` referencing Issue #76; verify exact-head review/CI; merge; post-merge verify; then release the durable claim row.
+- 2026-12-18 codex: PR #114 exact-head Core CI caught a machine-specific local patch path in this WO reference; replaced it with a public-safe private-work-directory description. No source or behavior changed; re-running security, privacy, parser parity, and surface checks on the corrected head.
