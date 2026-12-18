@@ -1,7 +1,7 @@
 # WO-AWIKI-SKILLECO-16 — negative_triggers routing veto (canonical registry)
 
 - Date: 2026-11-17
-- Agent: GLM (Kilo)
+- Agent: Codex (owner reassigned from Kilo, registry lane released to WO-AWIKI-CLOUD-3A)
 - Branch: `feat/negative-triggers`
 - Status: OPEN
 - Parent issue: #76 follow-up: "negative-condition metadata via canonical registry

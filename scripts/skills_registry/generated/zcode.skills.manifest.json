@@ -539,6 +539,11 @@
       "domain": "code,media"
     },
     {
+      "name": "multi-model-collaboration",
+      "target": "skills/awiki/multi-model-collaboration/SKILL.md",
+      "domain": "engineering"
+    },
+    {
       "name": "nextjs-turbopack",
       "target": "skills/ecosystem/nextjs-turbopack/SKILL.md",
       "domain": "code"

@@ -178,6 +178,7 @@ scripts/hermes/model-pool/model-pool.json
 !/.agents/skills/
 /.agents/skills/*
 !/.agents/skills/react-doctor/
+!/.agents/skills/multi-model-collaboration
 # .gemini/settings.json is tracked by design (public skill config);
 # only ignore local overrides.
 .gemini/settings.local.json
