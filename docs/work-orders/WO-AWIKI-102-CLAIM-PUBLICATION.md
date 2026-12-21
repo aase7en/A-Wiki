@@ -1,5 +1,17 @@
 # WO-AWIKI-102-CLAIM-PUBLICATION
 
+## Current residual checkpoint — PAUSED, not merged
+
+Status: PAUSED — unfinished residual implementation. Do not treat as DONE, abandoned history, or READY for source edits.
+Owner: unassigned for the residual scope. If this administrative release is accepted, remove only the remaining 11-path Kilo reservation; do not assign it to any other writer by this change.
+Recording date: 2026-12-21 Asia/Bangkok.
+Canonical review base: `8254e18eca9a3f05f984d4086df3c4a321a48af0`.
+Implementation checkpoint: [Draft PR #108](https://github.com/aase7en/A-Wiki/pull/108), branch `fix/claim-publication-102`, head `2e6c8f104542544af0bc4cbb5b1945bf04416082`; 32 branch-only commits at this check. Preserve branch, PR, commits, local recovery, and review evidence intact. Save no local recovery material to GitHub.
+Separate accepted scope: #121 records `WO-AWIKI-102-CLOSED-HISTORY` under Codex for `conductor/gate.py` and `tests/test_entry_gate_strict.py` only. That row and work order are unchanged and this does not admit any source writer.
+Next safe action: divide unfinished residual work into independently reviewable slices; approve one writer and exact branch and paths before admitting each slice. Reconcile #108/#109 and prior work rather than duplicating it. Keep normal gate, exact-head evidence and protected publication. No blanket handoff or automatic release of another claim.
+
+## Earlier publication and implementation record (unchanged)
+
 Status: PROPOSED / A0 claim-only PR. No source grant until accepted canonical main readback.
 Owner: GLM (Kilo). The unpublished claim was handed from chatgpt-a-conductor-integrator to the executor by operator decision D1 (2026-12-07) before first publication; the Windows staged copy stays untouched as the pre-handoff reference.
 Branch: fix/claim-publication-102
