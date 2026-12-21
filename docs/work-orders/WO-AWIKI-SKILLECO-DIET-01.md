@@ -1,5 +1,16 @@
 # WO-AWIKI-SKILLECO-DIET-01 — model-native skill routing profiles (Issue #76)
 
+## Current Phase D handoff (proposed)
+
+Status: BLOCKED — waiting for the claim-only PR #117 and accepted canonical readback. Not READY for source changes.
+Owner: codex (proposed recipient only)
+Branch: codex/skill-diet-phase-d-registry-76
+Scope: `skills-registry.json` only, after admission.
+Evidence: #117 reconciled against `84a4e584ebe8ba3d510a217c4791fb031ed0ef0b`; this document changes no canonical claim, source file, execution permission, tests, or policy.
+Next safe action: after independently reviewed claim publication and required CI, verify the exact task, branch, scope and owner from canonical main, resolve other Registry overlaps, and verify documented entry admission before marking READY. If entry still reports NO-GO, keep this continuation BLOCKED and use the separately reviewed maintenance lane.
+
+## Previous completed phase (unchanged record)
+
 Status: DONE — merged and post-merge verified
 Owner: codex
 Claimed: 2026-12-17 Asia/Bangkok
