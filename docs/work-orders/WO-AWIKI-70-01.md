@@ -1,9 +1,13 @@
 # WO-AWIKI-70-01 — reject duplicate handoff chunk IDs (#70)
 
-Status: BLOCKED — proposed claim only. No source admission.
-Proposed owner: codex.
-Proposed implementation branch: codex/issue-70-check-handoff.
-Canonical baseline: 4991d6c5db5443b21e1471548869834e3291781f.
+Status: READY for standard entry admission only — source admission not yet verified.
+Owner: codex (the sole implementation writer after successful admission; reviewer must be independent).
+Implementation branch: codex/issue-70-check-handoff.
+Checkpoint HEAD: `2f65a4780520516445ee37aef49e6ec121a427a5` (canonical claim merge #123 and verified execution branch tip at this check).
+Original proposal baseline: `4991d6c5db5443b21e1471548869834e3291781f`.
+Tests and evidence: post-main Core verification and py38-smoke succeeded at the checkpoint. The independent disposable Windows checker test below remains the implementation evidence, not an entry/admission result.
+Blocker: standard entry, branch and existing canonical claim/identity reconciliation are still required. Do not start source edits on an ambiguous or NO-GO result.
+Next safe action: once this checkpoint is reviewed and accepted, verify exact current main and branch, reconcile the existing claim without adding a duplicate row, and run the normal preflight and documented entry checks. If admitted, route only the two listed files to Codex on the bound branch; open a review PR, not a merge.
 
 ## Scope
 
