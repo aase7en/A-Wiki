@@ -3,7 +3,7 @@
 - Date: 2026-11-17
 - Agent: GLM (Kilo)
 - Branch: `feat/negative-triggers`
-- Status: OPEN
+- Status: DONE
 - Parent issue: #76 follow-up: "negative-condition metadata via canonical registry
   after #60 ownership reconciliation" (#60 verified closed → lane open).
 
@@ -62,4 +62,5 @@ GLM subagent independent review, anchored `VERDICT` line.
 
 ## Evidence
 
-- Filled at close.
+- Original implementation merged in [PR #100](https://github.com/aase7en/A-Wiki/pull/100) as `5ea103b7912431df83a051428f015813cc469b8d`. GitHub compare found no donor-only commits on `feat/negative-triggers`.
+- The Registry file was transferred separately in #117; this closes only the residual routing/test/work-order claim. No source or test changes. Open PR #111 remains a separate proposal and must not restore the historical donor row.
