@@ -3,7 +3,7 @@
 - Date: 2026-11-17
 - Agent: GLM (Kilo)
 - Branch: `fix/format-cost-p3-nits`
-- Status: OPEN
+- Status: DONE
 
 ## Context
 
@@ -33,4 +33,5 @@ GLM subagent independent review, anchored `VERDICT` line.
 
 ## Evidence
 
-- Filled at close.
+- Implementation merged in [PR #99](https://github.com/aase7en/A-Wiki/pull/99) as `ea7cd3f1a09796b02747389ff8e08ae748f1af59`.
+- Administrative reconciliation on 2026-12-21: GitHub compare showed 0 donor-branch-only commits. This closeout records the completed work order and releases only its claim; no source or test behavior changes.
