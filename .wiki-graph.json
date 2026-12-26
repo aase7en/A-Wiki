@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-26",
+  "generated_at": "2026-12-27",
   "stats": {
     "nodes": 577,
     "edges": 1851,
@@ -10,7 +10,7 @@
       "implements": 53,
       "extends": 43
     },
-    "broken_links": 41,
+    "broken_links": 40,
     "orphans": 29,
     "orphan_by_domain": {
       "context": 14,
@@ -7644,9 +7644,9 @@
     },
     {
       "from": "wiki/entities/ai-tools/a-wiki-skill-architecture.md",
-      "to": "a-router",
+      "to": "wiki/A-ROUTER.md",
       "type": "wikilink",
-      "broken": true,
+      "broken": false,
       "external": false
     },
     {
