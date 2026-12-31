@@ -28,3 +28,5 @@ Model tier: deterministic-executor / independent documentation review
 
 ## Checkpoint log
 - 2026-12-31 Sunboi: owner asks commit tooling guidance; base c454f8122a406da44a767604643b32c9cfbed275. Conductor gate GO; active PR paths checked, no ADR-0015 or UV claim/branch conflict. Candidate only; no production action.
+- 2026-12-31 Sunboi: full-history claim generation 1 RECONCILED, scoped claim and WO pushed at 31e05dc4a6e42eb02e80eee7e5bfb8acfce8d949. Claim-only privacy scan PASS (0 findings). ADR authored as proposed docs-only decision; no package manager/runtime/CI changed, no benchmark claimed. Candidate awaits exact documentation verification/review.
+- 2026-12-31 Sunboi: ADR content checks 11/11 PASS (10 expected policy/limitation markers and unique ADR-0015); repository privacy scanner exit 0, zero findings; git diff --check PASS. Claim reader RECONCILED generation 1; remote claim branch readback exact. No environment migration/benchmark performed; independent documentation review and hosted CI pending.
