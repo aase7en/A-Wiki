@@ -129,7 +129,8 @@ for m in models:
     if not is_free:
         continue
     model_id = m.get("id", "")
-    if "/free" in model_id:
+    # Only the exact free variant returned by the catalog is eligible.
+    if not isinstance(model_id, str) or not model_id.endswith(":free") or "/free" in model_id:
         continue
     context_length = m.get("context_length", 0) or 0
     score = min(context_length / 1000, 200)
@@ -138,16 +139,22 @@ for m in models:
         score += 50
     free_models.append({"id": model_id, "context": context_length, "score": score})
 
+if not free_models:
+    sys.exit("No explicit free catalog variant found; preserving the existing roster")
+
 free_models.sort(key=lambda x: -x["score"])
 
 def free_id(model_id):
-    if model_id.endswith(":free"):
-        return model_id
-    return model_id + ":free"
+    return model_id
 
 tier1_candidates = [m for m in free_models if m["context"] >= 64000]
 tier2_candidates = [m for m in free_models if "reasoning" in m["id"].lower() or "r1" in m["id"].lower()]
 tier3_candidates = [m for m in free_models if m["context"] >= 128000]
+
+# Do not activate legacy static defaults merely because unsupported catalog
+# IDs were filtered out. Preserve the previous roster on incomplete input.
+if not tier1_candidates or not tier2_candidates or len({m["id"] for m in tier3_candidates}) < 2:
+    sys.exit("Insufficient explicit free catalog variants for all tiers; preserving the existing roster")
 
 # Fallback defaults
 FALLBACK_T1_PRIMARY = "google/gemini-2.5-flash:free"
