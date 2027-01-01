@@ -199,6 +199,7 @@ def run_scan(policy: dict[str, Any], scorecard: dict[str, Any],
              apply_changes: bool, repo_root: Path) -> dict[str, Any]:
     decisions: list[dict[str, Any]] = []
     applied = 0
+    eligible = 0
     proposed = 0
 
     for name, agent_cfg in policy.get("agents", {}).items():
@@ -209,14 +210,20 @@ def run_scan(policy: dict[str, Any], scorecard: dict[str, Any],
 
         action = decision["action"]
         if action == "apply":
-            applied += 1
+            decision["execution_status"] = "missing_file"
             file_rel = agent_cfg.get("file", f".kilo/agents/{name}.md")
             file_path = repo_root / file_rel
             if file_path.exists():
                 old_text = file_path.read_text("utf-8")
                 new_text = rewrite_frontmatter_model(old_text, decision["to"])
-                if apply_changes:
+                decision["execution_status"] = "unchanged"
+                if new_text != old_text:
+                    eligible += 1
+                    decision["execution_status"] = "would_apply"
+                if apply_changes and new_text != old_text:
                     file_path.write_text(new_text, "utf-8")
+                    applied += 1
+                    decision["execution_status"] = "applied"
                     # write revert log
                     log_path_str = policy.get("apply_policy", {}).get("revert_log", "")
                     if log_path_str:
@@ -240,6 +247,7 @@ def run_scan(policy: dict[str, Any], scorecard: dict[str, Any],
     return {
         "decisions": decisions,
         "applied": applied,
+        "eligible": eligible,
         "proposed": proposed,
         "timestamp": now_iso(),
     }
@@ -339,13 +347,20 @@ def main() -> int:
         f"",
         f"**Timestamp**: {report['timestamp']}",
         f"**Applied**: {report['applied']}",
+        f"**Eligible changes**: {report['eligible']}",
         f"**Proposed**: {report['proposed']}",
         f"",
     ]
 
     for d in report["decisions"]:
         if d["action"] == "apply":
-            summary_lines.append(f"- **{d['agent_name']}**: {d['from']} → {d['to']} (gain={d['gain']}, {d['role_dimension']})")
+            status = {
+                "would_apply": "WOULD APPLY (not applied)",
+                "applied": "APPLIED",
+                "missing_file": "MISSING FILE (not applied)",
+                "unchanged": "UNCHANGED (not applied)",
+            }[d["execution_status"]]
+            summary_lines.append(f"- **{d['agent_name']}**: {status}: {d['from']} → {d['to']} (gain={d['gain']}, {d['role_dimension']})")
         elif d["action"] == "propose":
             summary_lines.append(f"- ⚠️ **{d['agent_name']}**: PROPOSE {d['from']} → {d['to']} (gain={d['gain']}, tier-up)")
         else:

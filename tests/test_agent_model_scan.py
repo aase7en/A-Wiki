@@ -211,14 +211,20 @@ def test_dry_run_does_not_modify_files(scan, tmp_path, monkeypatch):
 
     policy = json.loads(json.dumps(POLICY))
     policy["agents"]["code-reviewer"]["file"] = str(agents / "code-reviewer.md")
+    log_path = tmp_path / "scan-log.jsonl"
+    policy["apply_policy"]["revert_log"] = str(log_path)
     monkeypatch.setattr(scan, "REPO_ROOT", tmp_path)
 
     report = scan.run_scan(policy, SCORECARD, apply_changes=False, repo_root=tmp_path)
     after = (agents / "code-reviewer.md").read_text("utf-8")
     assert after == before  # dry-run must not write
+    assert report["applied"] == 0
+    assert report["eligible"] == 1
+    assert not log_path.exists()
     # but it should still report the would-be apply
     applied = [d for d in report["decisions"] if d["action"] == "apply"]
     assert applied, "dry-run should surface intended applies"
+    assert next(d for d in applied if d["agent_name"] == "code-reviewer")["execution_status"] == "would_apply"
 
 
 def test_apply_writes_model_and_logs(scan, tmp_path, monkeypatch):
@@ -233,12 +239,44 @@ def test_apply_writes_model_and_logs(scan, tmp_path, monkeypatch):
     after = (agents / "code-reviewer.md").read_text("utf-8")
     assert "model: " in after
     assert "google/gemini-3.5-flash" not in after  # changed to better candidate
-    assert report["applied"] >= 1
+    assert report["applied"] == 1
+    assert report["eligible"] == 1
+    assert next(d for d in report["decisions"] if d["agent_name"] == "code-reviewer")["execution_status"] == "applied"
     assert log_path.exists()
     # revert log must record from->to for revertibility
     first_line = json.loads(log_path.read_text("utf-8").splitlines()[0])
     assert first_line["from"] == "google/gemini-3.5-flash"
     assert "to" in first_line
+
+
+@pytest.mark.parametrize("apply_changes", [False, True])
+@pytest.mark.parametrize("case", ["missing", "already_matching"])
+def test_ineligible_apply_decisions_do_not_count_as_writes(scan, tmp_path, apply_changes, case):
+    policy = json.loads(json.dumps(POLICY))
+    policy["agents"] = {"code-reviewer": policy["agents"]["code-reviewer"]}
+    path = tmp_path / ".kilo" / "agents" / "code-reviewer.md"
+    log_path = tmp_path / "scan-log.jsonl"
+    policy["apply_policy"]["revert_log"] = str(log_path)
+
+    decision = scan.decide_agent(policy["agents"]["code-reviewer"], SCORECARD, policy)
+    assert decision["action"] == "apply"
+    before = None
+    if case == "already_matching":
+        path.parent.mkdir(parents=True)
+        before = scan.rewrite_frontmatter_model(MD_SAMPLE, decision["to"]).encode("utf-8")
+        path.write_bytes(before)
+
+    report = scan.run_scan(policy, SCORECARD, apply_changes, tmp_path)
+    assert report["decisions"][0]["action"] == "apply"  # preserve recommendation
+    expected_status = "missing_file" if case == "missing" else "unchanged"
+    assert report["decisions"][0]["execution_status"] == expected_status
+    assert report["applied"] == 0
+    assert report["eligible"] == 0
+    assert not log_path.exists()
+    if before is None:
+        assert not path.exists()
+    else:
+        assert path.read_bytes() == before
 
 
 def test_revert_restores_previous_model(scan, tmp_path, monkeypatch):
